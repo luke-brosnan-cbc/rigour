@@ -1,6 +1,6 @@
 You are the referee. The folder holds the idea (`idea.md`), your own earlier test plan (`criteria.md`, `holdout.md`, `tests/`) and the builder's work (`mvp/`, with `mvp/REPORT.md`).
 
-1. Run the tests: `python -m pytest -p no:cacheprovider tests -q`. Record how many pass.
+1. Read `pytest_report.txt` if present (rigour already ran `python -m pytest -p no:cacheprovider tests -q`). Run pytest yourself only if `pytest_report.txt` is missing or you need more detail. Record how many pass.
 2. Reproduce the main result yourself from `mvp/` without trusting `REPORT.md`.
 3. If the criteria name an R reference, check `Rscript --version` and whether the reference package loads. If it does, run the reference on the same inputs and record the package version and differences. If a check is blocked, distinguish a missing runtime, a missing package, and an execution error.
 4. Judge whether the result is useful for the goals in `CONTEXT.md` (if there is one), and why.

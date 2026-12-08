@@ -2,12 +2,16 @@
   "records": "~/research-records",
   "adoption_tracks": [],
   "scout_survivors": 3,
-  "duplicate_threshold": 0.35,
+  "duplicate_threshold": 0.45,
+  "novelty_cascade_confidence": 0.85,
   "prior_art": {
     "sources": [
       "arxiv",
       "semantic_scholar",
-      "github"
+      "github",
+      "pypi",
+      "cran",
+      "huggingface"
     ],
     "per_source": 5
   },
@@ -18,7 +22,7 @@
   "roles": {
     "precheck": {
       "agent": "claude-a",
-      "model": "sonnet",
+      "model": "haiku",
       "effort": "low"
     },
     "scout": {
@@ -63,13 +67,13 @@
     },
     "synth": {
       "agent": "claude-a",
-      "model": "sonnet",
+      "model": "haiku",
       "effort": "low"
     },
     "triage": {
       "agent": "claude-a",
-      "model": "sonnet",
-      "effort": "medium"
+      "model": "haiku",
+      "effort": "low"
     }
   },
   "fallback": {
@@ -98,6 +102,12 @@
       "env": {
         "CODEX_HOME": "~/.codex-rigour"
       }
+    },
+    "local": {
+      "kind": "openai_compat",
+      "base_url": "http://localhost:11434/v1",
+      "api_key_env": "",
+      "model": "qwen2.5:7b"
     }
   }
 }

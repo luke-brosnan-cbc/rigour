@@ -91,14 +91,52 @@ def github(words: list[str], k: int) -> list[dict]:
             for r in data.get("items") or []]
 
 
+def pypi(words: list[str], k: int) -> list[dict]:
+    """Check PyPI JSON metadata for candidate package names built from the query words."""
+    # shortcut: PyPI has no unauthenticated JSON search API; probe likely slugs from the first words
+    low = [re.sub(r"[^a-z0-9-]+", "", w.lower()) for w in words[:3] if len(w) > 2]
+    slugs = list(dict.fromkeys([*low, *(f"{a}-{b}" for a, b in zip(low, low[1:])),
+                                *(f"py{w}" for w in low[:2]), *(f"{w}-py" for w in low[:2])]))
+    out = []
+    for slug in slugs:
+        if len(out) >= k or not slug:
+            break
+        try:
+            info = json.loads(get(f"https://pypi.org/pypi/{urllib.parse.quote(slug)}/json")).get("info") or {}
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue
+            raise
+        out.append({"source": "pypi", "title": info.get("name") or slug,
+                    "url": info.get("project_url") or f"https://pypi.org/project/{slug}/",
+                    "text": f"{info.get('summary') or ''} (v{info.get('version') or '?'})"})
+    return out
+
+
+def cran(words: list[str], k: int) -> list[dict]:
+    data = json.loads(get("https://r-universe.dev/api/search?" + urllib.parse.urlencode({"q": " ".join(words), "limit": k})))
+    return [{"source": "cran", "title": p.get("Package") or "",
+             "url": f"https://cran.r-project.org/package={p['Package']}" if p.get("_user") == "cran"
+                    else f"https://{p.get('_user', 'r-universe')}.r-universe.dev/{p.get('Package', '')}",
+             "text": f"{p.get('Title') or ''}. {p.get('Description') or ''}"}
+            for p in data.get("results") or [] if p.get("Package")]
+
+
+def huggingface(words: list[str], k: int) -> list[dict]:
+    data = json.loads(get("https://huggingface.co/api/models?" + urllib.parse.urlencode({"search": " ".join(words), "limit": k})))
+    return [{"source": "huggingface", "title": m.get("id") or "", "url": f"https://huggingface.co/{m['id']}",
+             "text": f"{m.get('pipeline_tag') or 'model'} ({m.get('downloads', 0)} downloads, {m.get('likes', 0)} likes)"}
+            for m in data if isinstance(m, dict) and m.get("id")]
+
+
 SOURCES = {"arxiv": lambda w, k: narrowing(arxiv, w, k, 4), "semantic_scholar": semantic_scholar, "openalex": openalex,
-           "github": lambda w, k: narrowing(github, w, k, 3)}
+           "github": lambda w, k: narrowing(github, w, k, 3), "pypi": pypi, "cran": cran, "huggingface": huggingface}
 
 
 def search(query: str, sources: list[str] | None = None, k: int = 5) -> list[dict]:
     """Top k hits per source. A source that fails (rate limit, no network) is skipped, never fatal."""
     words, hits = keywords(query), []
-    for name in ["arxiv", "semantic_scholar", "github"] if sources is None else sources:  # [] turns the search off
+    for name in ["arxiv", "semantic_scholar", "github", "pypi", "cran", "huggingface"] if sources is None else sources:  # [] turns the search off
         try:
             hits += SOURCES[name](words, k)
         except Exception as e:  # noqa: BLE001  a cheap pre-check must not stop a run

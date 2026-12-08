@@ -64,12 +64,13 @@ Settings that hold a set of values (`roles`, `agents`, `budget`) merge one level
 |---|---|---|
 | `records` | `~/research-records` | The records folder or git remote |
 | `roles` | see the file | The agent, model, effort, skills and limits (`minutes`, `max_usd`) for each role |
-| `agents` | `claude-a`, `claude-b`, `codex` | Each agent's kind (`claude` or `codex`) and its environment variables |
+| `agents` | `claude-a`, `claude-b`, `codex`, `local` | Each agent's kind (`claude`, `codex` or `openai_compat`) and its settings |
 | `fallback` | `{"codex": "claude-b"}` | The agent to use when Codex is not installed |
 | `adoption_tracks` | `[]` | Tracks where novelty does not decide anything |
 | `scout_survivors` | `3` | The maximum number of ideas that one scout keeps |
-| `duplicate_threshold` | `0.35` | The word overlap at which a new idea counts as a duplicate |
-| `prior_art` | arXiv, Semantic Scholar, GitHub, 5 each | The search APIs for the pre-check, and the hits per source |
+| `duplicate_threshold` | `0.45` | The TF-IDF cosine similarity at which a new idea counts as a duplicate |
+| `novelty_cascade_confidence` | `0.85` | Skip `novelty2` when `novelty1` finds a matching URL at or above this confidence (`null` runs both) |
+| `prior_art` | arXiv, Semantic Scholar, GitHub, PyPI, CRAN, Hugging Face, 5 each | The search APIs for the pre-check, and the hits per source |
 | `budget` | `session_usd` 5, `day_usd` 10 | Spending caps. See [Budgets and usage](#budgets-and-usage). |
 | `independence` | `session` | How different the builder and the referee must be |
 | `auto_commit` | `true` | Commit and push the records repo after each step |
@@ -86,16 +87,16 @@ Each role is a separate agent: a fresh, isolated session with its own instructio
 | Role | Default model | Job |
 |---|---|---|
 | `scout` | Sonnet | Generates ideas and drops the ones with clear prior art |
-| `precheck` | Sonnet | Searches the free APIs with its own queries and stops ideas with a clear match |
+| `precheck` | Haiku | Searches the free APIs with its own queries and stops ideas with a clear match |
 | `novelty1`, `novelty2` | Sonnet, Opus | Two independent prior-art checks |
 | `tiebreak` | Opus | Decides when the two checks disagree |
-| `triage` | Sonnet | Decides if a build is worth the time |
+| `triage` | Haiku | Decides if a build is worth the time |
 | `referee_spec` | Sonnet | Writes the criteria and the sealed tests |
 | `builder` | Sonnet | Builds the MVP from the criteria |
-| `referee_judge` | Opus | Runs the tests and writes the verdict |
-| `synth` | Sonnet | Writes the session journal, links and merges ideas, and updates the claim store |
+| `referee_judge` | Opus | Reviews the test output, reproduces the result and writes the verdict |
+| `synth` | Haiku | Writes the session journal, links and merges ideas, and updates the claim store |
 
-Use `"model": "default"` for Codex's default model. To skip the pre-check or triage, remove that role from `roles`.
+Use `"model": "default"` for Codex's default model. To skip the pre-check or triage, remove that role from `roles`. To run `precheck`, `triage` or `synth` on a local model (Ollama, LM Studio, vLLM) or a cheap OpenAI-compatible API, point those roles at the optional `local` agent (`kind: "openai_compat"`).
 
 ### Independence
 
@@ -149,6 +150,9 @@ Before any of this, the scout step drops near-duplicate ideas. It compares the w
 | Semantic Scholar | optional, raises the rate limit | `S2_API_KEY` |
 | OpenAlex | needed for more than a few calls a day | `OPENALEX_API_KEY` |
 | GitHub repositories | optional, raises the rate limit | `GITHUB_TOKEN` |
+| PyPI packages | not needed (probes likely slugs) | none |
+| CRAN and R-universe | not needed | none |
+| Hugging Face models | not needed | none |
 
 Put keys in environment variables only, never in a settings file. Without keys, the search covers little outside computer science and physics: arXiv has few economics papers, and the keyless Semantic Scholar pool is often rate-limited. For economics and business topics, get the free Semantic Scholar and OpenAlex keys and add `openalex` to the sources. Set `"sources": []` to turn the search off. To add OpenAlex, list it in `prior_art.sources`. To try a search by hand, run `py search.py "<title>"`.
 
@@ -174,6 +178,8 @@ A session follows these steps:
 `schedule` uses Windows Task Scheduler. On macOS and Linux, it prints a cron line for you to add. The computer must be on, awake and logged in at that time. The log goes to `logs/<task_name>.log`.
 
 To repair a run by hand, use `py loop.py resume <idea-id>`. rigour copies the last MVP that worked or partly worked, and adds regression tests for the reported defects. The builder then tries one repair.
+
+To export a working prototype and its sealed tests to a standalone repo folder, run `py loop.py promote <idea-id> [dir]`. To seed `frontier.jsonl` and `knowledge.jsonl` from runs recorded before v2, run `py loop.py backfill`. Every rebuild also writes `DASHBOARD.html` in the records folder so you can review live ideas, spend and canaries in a browser.
 
 ## Pursuit
 

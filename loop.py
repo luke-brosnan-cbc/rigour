@@ -5,8 +5,10 @@
     py loop.py run <idea-id>            # novelty x2 (+ tie-break) -> triage -> referee tests -> build -> judge -> record
     py loop.py resume <idea-id>          # advance the latest works or partial run one step (repair) and judge it again
     py loop.py stats [days]              # reward per USD, verdicts, canaries, slow or stopped roles, prediction error
-    py loop.py canary [n]               # plant n known (dropped) ideas, check the novelty agents catch them
-    py loop.py calibration              # canary catch rate per agent
+    py loop.py canary [n]               # plant n known (dropped) + 1 known-novel idea, check novelty agents
+    py loop.py calibration              # canary recall (existing) and specificity (novel) per agent
+    py loop.py backfill                 # seed frontier.jsonl and knowledge.jsonl from existing runs
+    py loop.py promote <idea-id> [dir]  # export latest working MVP + sealed tests to a standalone repo
     py loop.py usage [now]              # 5-hour and weekly subscription usage per agent (now = live reading)
     py loop.py auto [cycles] [topic]    # a fixed number of cycles, then a session report
     py loop.py night [minutes] [topic]  # start work until the time is up, then write a session report
@@ -22,6 +24,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -29,7 +32,9 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -221,6 +226,55 @@ def add_r_to_path(env: dict[str, str]) -> None:
             return
 
 
+OPENAI_COMPAT_ROLES = {"precheck": "novelty.json", "triage": "triage.json", "synth": "bundle"}
+
+
+def call_openai_compat(role: str, r: dict, a: dict, cwd: Path, prompt: str, minutes: float) -> None:
+    """Optional $0 local (Ollama/vLLM) or cheap-API OpenAI-compatible backend for non-tool roles."""
+    target = OPENAI_COMPAT_ROLES.get(role)
+    if not target:
+        raise SystemExit(f"{role}: openai_compat supports only {sorted(OPENAI_COMPAT_ROLES)} (no shell/web tools)")
+    files, budget = [], 40000
+    for p in sorted(cwd.iterdir()):
+        if p.is_file() and p.suffix in (".md", ".json") and not p.name.startswith("_") and budget > 0:
+            chunk = p.read_text(encoding="utf-8", errors="replace")[:budget]
+            files.append(f"### {p.name}\n\n{chunk}")
+            budget -= len(chunk)
+    fmt = ('Return ONLY a JSON object mapping filenames to contents, e.g. '
+           '{"journal.md": "...", "links.json": [], "knowledge_ops.json": [], "merges.json": []}.'
+           if target == "bundle" else f"Return ONLY valid JSON for `{target}` with no markdown fences.")
+    body = {"model": r.get("model") or a.get("model") or "qwen2.5:7b",
+            "messages": [{"role": "system", "content": prompt},
+                         {"role": "user", "content": "\n\n".join(files) + "\n\n" + fmt}],
+            "temperature": 0.2}
+    headers = {"Content-Type": "application/json", "User-Agent": "rigour-openai-compat"}
+    if key := os.environ.get(a.get("api_key_env", "")):
+        headers["Authorization"] = f"Bearer {key}"
+    url = a["base_url"].rstrip("/") + "/chat/completions"
+    print(f"  [{role}: {r['agent']}/{body['model']}] in {cwd.name}", flush=True)
+    t0 = time.time()
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
+    with urllib.request.urlopen(req, timeout=min(int(minutes * 60), 300)) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    text = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    (cwd / f"_{role}.log").write_text(text, encoding="utf-8")
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S) or re.search(r"(\{.*\})", text, re.S)
+    parsed = json.loads(m.group(1) if m else text)
+    if target == "bundle":
+        for name, val in parsed.items():
+            if Path(name).name == name and name.endswith((".md", ".json")):
+                (cwd / name).write_text(val if isinstance(val, str) else json.dumps(val, indent=1), encoding="utf-8")
+    else:
+        (cwd / target).write_text(json.dumps(parsed, indent=1), encoding="utf-8")
+    us = data.get("usage") or {}
+    in_tok, out_tok = int(us.get("prompt_tokens") or 0), int(us.get("completion_tokens") or 0)
+    cost = in_tok * float(a.get("cost_per_1m_in", 0)) / 1e6 + out_tok * float(a.get("cost_per_1m_out", 0)) / 1e6
+    u = {"result": {"total_cost_usd": cost, "is_error": False,
+                    "usage": {"input_tokens": in_tok, "output_tokens": out_tok}}, "five": "", "seven": ""}
+    log_metrics(cwd, role, r, u, time.time() - t0)
+    print(f"  [{role} complete] {r['agent']} | USD-equivalent ${cost:.4f}", flush=True)
+
+
 def call(role: str, cwd: Path, task: str = "", tools: list[str] | None = None) -> None:
     """One fresh, isolated agent session in cwd. Results come back as files; cost and tokens go to metrics.csv."""
     r = role_cfg(role)
@@ -228,12 +282,15 @@ def call(role: str, cwd: Path, task: str = "", tools: list[str] | None = None) -
     skills = "".join(f"\n\n## Skill: {s}\n\n" + (HERE / "plugin" / "skills" / s / "SKILL.md").read_text(encoding="utf-8")
                      for s in r.get("skills", []))
     prompt = (HERE / "roles" / ROLE_FILES[role]).read_text(encoding="utf-8") + skills + (f"\n\n## Task\n\n{task}" if task else "")
+    limit_minutes, max_usd = ROLE_LIMITS.get(role, (60, None))
+    minutes = min(r.get("minutes", limit_minutes), CFG.get("max_call_minutes", 60))
+    if a["kind"] == "openai_compat":
+        call_openai_compat(role, r, a, cwd, prompt, minutes)
+        return
     env = {**os.environ, **{k: os.path.expanduser(v) for k, v in a.get("env", {}).items()}}
     tools = tools or ["Read", "Write", "Glob", "Grep", *WEB]
     if any(tool in R for tool in tools):
         add_r_to_path(env)
-    limit_minutes, max_usd = ROLE_LIMITS.get(role, (60, None))
-    minutes = min(r.get("minutes", limit_minutes), CFG.get("max_call_minutes", 60))
     max_usd = r.get("max_usd", max_usd)
     if a["kind"] == "claude":
         # --safe-mode: no CLAUDE.md, memory, hooks or plugins. --restricted: file tools stay inside cwd.
@@ -387,12 +444,18 @@ def related(ws: Path, query: str, copy_mvps: int = 0) -> None:
         linked = [i for i, _ in sorted(act.items(), key=lambda kv: -kv[1]) if i in digest and i not in top][:5]
         extra = "".join(f"- linked: {digest[i][:240]}\n" for i in linked)
     (ws / "RELATED.md").write_text("# Related earlier records\n\n" + (hits or "None found.\n") + extra, encoding="utf-8")
-    skip = shutil.ignore_patterns("_*", "__pycache__")
     for n, run in enumerate(dict.fromkeys(re.findall(r"runs/([^/\s]+)/", hits))):
         if n >= copy_mvps:
             break
-        if (RUNS / run / "mvp").exists():
-            shutil.copytree(RUNS / run / "mvp", ws / "related" / run, ignore=lambda d, names: skip(d, names) | watch.skip_big(d, names))
+        src = RUNS / run / "mvp"
+        if src.exists():
+            dst = ws / "related" / run
+            dst.mkdir(parents=True, exist_ok=True)
+            if (src / "REPORT.md").is_file():
+                shutil.copy2(src / "REPORT.md", dst / "REPORT.md")
+            files = sorted(p.relative_to(src).as_posix() for p in src.rglob("*")
+                           if p.is_file() and "__pycache__" not in p.parts and not p.name.startswith("_"))
+            (dst / "FILES.txt").write_text("\n".join(files) + "\n", encoding="utf-8")
 
 
 def knowledge_pack(ws: Path, role: str, text: str) -> None:
@@ -444,16 +507,18 @@ def found(check: dict | None) -> bool:
 
 
 def novelty(run: Path, idea_text: str, roles=("novelty1", "novelty2"), task: str = "") -> dict:
-    out = {}
-    for role in roles:
+    def one(role: str) -> tuple[str, dict]:
         ws = run / f"novelty-{role}"
         ws.mkdir(parents=True, exist_ok=True)
         (ws / "idea.md").write_text(idea_text, encoding="utf-8")
         if (run / "precheck" / "hits.json").exists():  # a head start from the free search
             shutil.copy(run / "precheck" / "hits.json", ws)
         call(role, ws, task=task)
-        out[role] = read_json(ws / "novelty.json")
-    return out
+        return role, read_json(ws / "novelty.json")
+    if len(roles) <= 1:
+        return dict([one(roles[0])]) if roles else {}
+    with ThreadPoolExecutor(max_workers=len(roles)) as pool:
+        return dict(pool.map(one, roles))
 
 
 def check_independence() -> None:
@@ -480,8 +545,18 @@ def run_idea(idea_id: str) -> Path:
         pre = precheck(run, idea)
         if found(pre):
             return record(idea_id, run, {"verdict": "exists", "novelty": {"precheck": pre}})
-        print(f"1/5 novelty: two independent checks on {idea_id}")
-        nov = novelty(run, idea)
+        cascade = CFG.get("novelty_cascade_confidence", 0.85)
+        if cascade is not None:
+            print(f"1/5 novelty: check 1 on {idea_id} (cascade at confidence >= {cascade})")
+            nov = novelty(run, idea, ("novelty1",))
+            n1 = nov["novelty1"]
+            if found(n1) and float(n1.get("confidence") or 0) >= float(cascade):
+                return record(idea_id, run, {"verdict": "exists", "novelty": nov})
+            print(f"1/5 novelty: check 2 on {idea_id}")
+            nov.update(novelty(run, idea, ("novelty2",)))
+        else:
+            print(f"1/5 novelty: two independent checks on {idea_id}")
+            nov = novelty(run, idea)
         verdicts = {v["verdict"] for v in nov.values()}
         decisive = list(nov.values())
         if len(verdicts) > 1:
@@ -620,6 +695,14 @@ def judge_mvp(idea_id: str, run: Path, spec: Path, mvp: Path, sealed: str,
     shutil.copytree(spec, judge)
     shutil.copytree(spec, run / "referee")
     shutil.copytree(mvp, judge / "mvp", ignore=watch.skip_big)
+    if (judge / "tests").is_dir():  # run pytest in Python first so Opus does not burn turns running it
+        try:
+            p = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests", "-q"],
+                               cwd=judge, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+            report = f"exit_code: {p.returncode}\n\n{p.stdout}\n{p.stderr}".strip() + "\n"
+        except subprocess.TimeoutExpired as e:
+            report = f"exit_code: timeout (120s)\n\n{e.stdout or ''}\n{e.stderr or ''}".strip() + "\n"
+        (judge / "pytest_report.txt").write_text(report, encoding="utf-8")
     call("referee_judge", judge, tools=["Read", "Write", "Glob", "Grep", *PY, *R])
     v = read_json(judge / "verdict.json")
     claims = v.get("claims") if isinstance(v.get("claims"), dict) else {}
@@ -656,21 +739,40 @@ def record(idea_id: str, run: Path, v: dict) -> Path:
     return run
 
 
-def words(idea_text: str) -> set[str]:
-    """Content words of an idea's title and problem, for a cheap duplicate check."""
+def word_counts(idea_text: str) -> Counter:
+    """Content-word counts of an idea's title and problem, for TF-IDF duplicate detection."""
     title = re.search(r"^title: (.*)$", idea_text, re.M)
     problem = idea_text.split("## Problem", 1)[1].split("\n## ", 1)[0] if "## Problem" in idea_text else ""
-    return {w for w in re.findall(r"[a-z0-9]+", ((title.group(1) if title else "") + " " + problem).lower()) if len(w) > 3}
+    return Counter(w for w in re.findall(r"[a-z0-9]+", ((title.group(1) if title else "") + " " + problem).lower()) if len(w) > 3)
+
+
+def words(idea_text: str) -> set[str]:
+    """Content words of an idea's title and problem."""
+    return set(word_counts(idea_text))
 
 
 def near_duplicate(idea_text: str, threshold: float | None = None) -> str | None:
-    """The existing idea whose words overlap most (Jaccard), if the overlap reaches the threshold. No LLM."""
-    threshold = CFG.get("duplicate_threshold", 0.35) if threshold is None else threshold
-    mine, best = words(idea_text), (0.0, None)
-    for p in (RECORDS / "ideas").glob("*.md"):
-        other = words(p.read_text(encoding="utf-8"))
-        if mine and other:
-            best = max(best, (len(mine & other) / len(mine | other), p.stem), key=lambda b: b[0])
+    """The existing idea with highest TF-IDF cosine similarity, if it reaches threshold. No LLM."""
+    threshold = CFG.get("duplicate_threshold", 0.45) if threshold is None else threshold
+    mine = word_counts(idea_text)
+    if not mine:
+        return None
+    docs = [(p.stem, word_counts(p.read_text(encoding="utf-8"))) for p in (RECORDS / "ideas").glob("*.md")]
+    docs = [(name, c) for name, c in docs if c]
+    if not docs:
+        return None
+    n_docs = len(docs) + 1
+    df = Counter(w for _, c in docs for w in c)
+    df.update(mine.keys())
+    idf = {w: math.log((n_docs + 1) / (cnt + 1)) + 1.0 for w, cnt in df.items()}
+    norm = lambda v: math.sqrt(sum((c * idf[w]) ** 2 for w, c in v.items()))  # noqa: E731
+    mine_norm = norm(mine)
+    best = (0.0, None)
+    for name, other in docs:
+        dot = sum(mine[w] * other[w] * idf[w] ** 2 for w in mine.keys() & other.keys())
+        denom = mine_norm * norm(other)
+        if denom:
+            best = max(best, (dot / denom, name), key=lambda b: b[0])
     return best[1] if best[0] >= threshold else None
 
 
@@ -784,24 +886,48 @@ def scout(topic: str, track: str | None = None) -> list[str]:
     return added
 
 
+CALIBRATION_FIELDS = ["date", "canary", "agent", "verdict", "caught", "confidence", "kind"]
+
+
 def dropped_ideas() -> list[Path]:
     return [p for p in (RECORDS / "ideas").glob("*.md")
             if re.search(r"^status: dropped$", p.read_text(encoding="utf-8"), re.M)]
 
 
-def canary(n: int = 1, roles=("novelty1", "novelty2"), candidates: list[Path] | None = None) -> list[Path]:
+def novel_ideas() -> list[Path]:
+    """Known-novel ideas (prototype or in-use, outside adoption tracks) for negative canary checks."""
+    out = []
+    for p in (RECORDS / "ideas").glob("*.md"):
+        text = p.read_text(encoding="utf-8")
+        if re.search(r"^status: (prototype|in-use)$", text, re.M) and track_of(text) not in ADOPT:
+            out.append(p)
+    return out
+
+
+def canary(n: int = 1, roles=("novelty1", "novelty2"), candidates: list[Path] | None = None,
+           include_negative: bool = True) -> list[Path]:
     dropped = dropped_ideas() if candidates is None else candidates
-    selected = random.sample(dropped, min(n, len(dropped)))
+    pos = random.sample(dropped, min(n, len(dropped)))
+    neg = random.sample(novel_ideas(), 1) if include_negative and novel_ideas() else []
+    selected = [(p, "positive") for p in pos] + [(p, "negative") for p in neg]
     if not selected:
-        print("No eligible dropped ideas for calibration.")
+        print("No eligible ideas for calibration.")
         return []
     log = RECORDS / "calibration.csv"
+    if log.exists() and log.read_text(encoding="utf-8").split("\n", 1)[0].strip() != ",".join(CALIBRATION_FIELDS):
+        old = list(csv.DictReader(open(log, encoding="utf-8")))
+        for row in old:
+            row.setdefault("kind", "positive")
+        with open(log, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, CALIBRATION_FIELDS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(old)
     new = not log.exists()
     with open(log, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if new:
-            w.writerow(["date", "canary", "agent", "verdict", "caught", "confidence"])
-        for p in selected:
+            w.writerow(CALIBRATION_FIELDS)
+        for p, kind in selected:
             text = p.read_text(encoding="utf-8")
             title = re.search(r"^title: (.*)$", text, re.M).group(1)
             problem = text.split("## Problem", 1)[1].split("##", 1)[0].strip() if "## Problem" in text else ""
@@ -810,21 +936,27 @@ def canary(n: int = 1, roles=("novelty1", "novelty2"), candidates: list[Path] | 
             pre = precheck(run, blind)
             if pre:  # the cheap tier gets a catch rate too
                 agent = f"precheck/{role_cfg('precheck')['model']}"
-                w.writerow([now("%Y-%m-%d"), p.stem, agent, pre["verdict"], found(pre), pre.get("confidence")])
-                print(f"  {p.stem} / {agent}: {pre['verdict']}")
+                ok = found(pre) if kind == "positive" else not found(pre)
+                w.writerow([now("%Y-%m-%d"), p.stem, agent, pre["verdict"], ok, pre.get("confidence"), kind])
+                print(f"  {p.stem} ({kind}) / {agent}: {pre['verdict']}")
             for role, res in novelty(run, blind, roles).items():
                 agent = f"{role_cfg(role)['agent']}/{role_cfg(role)['model']}"
-                w.writerow([now("%Y-%m-%d"), p.stem, agent, res["verdict"], res["verdict"] == "exists", res.get("confidence")])
-                print(f"  {p.stem} / {agent}: {res['verdict']}")
+                ok = (res["verdict"] == "exists") if kind == "positive" else (res["verdict"] != "exists")
+                w.writerow([now("%Y-%m-%d"), p.stem, agent, res["verdict"], ok, res.get("confidence"), kind])
+                print(f"  {p.stem} ({kind}) / {agent}: {res['verdict']}")
     commit(f"canary x{len(selected)}")
-    return selected
+    return pos
 
 
 def calibration() -> None:
     rows = list(csv.DictReader(open(RECORDS / "calibration.csv", encoding="utf-8")))
     for agent in sorted({r["agent"] for r in rows}):
         mine = [r for r in rows if r["agent"] == agent]
-        print(f"{agent}: caught {sum(r['caught'] == 'True' for r in mine)}/{len(mine)} canaries")
+        pos = [r for r in mine if (r.get("kind") or "positive") == "positive"]
+        neg = [r for r in mine if r.get("kind") == "negative"]
+        pos_s = f"existing caught {sum(r['caught'] == 'True' for r in pos)}/{len(pos)}" if pos else "existing -"
+        neg_s = f", novel spared {sum(r['caught'] == 'True' for r in neg)}/{len(neg)}" if neg else ""
+        print(f"{agent}: {pos_s}{neg_s}")
 
 
 def untested(track: str | None = None) -> list[str]:
@@ -1163,6 +1295,72 @@ def init() -> None:
     print(f"Records folder ready: {RECORDS}. Edit CONTEXT.md first.")
 
 
+def backfill() -> tuple[int, int]:
+    """Seed frontier.jsonl and knowledge.jsonl from existing runs so v2 memory does not start cold."""
+    existing_frontier = {r["idea"] for r in memory.read_jsonl(FRONTIER)}
+    claims = memory.read_jsonl(KNOWLEDGE)
+    seen_runs = {ev for c in claims for ev in c.get("evidence", [])}
+    latest: dict[str, tuple[str, dict]] = {}
+    for f in sorted(RUNS.glob("*/result.json"), key=lambda p: p.parent.name):
+        v = read_optional(f, {})
+        if v.get("idea_id") and v.get("verdict") in memory.JUDGED:
+            latest[v["idea_id"]] = (f.parent.name, v)
+    steps_added, claims_added = 0, 0
+    for idea_id, (run_name, v) in sorted(latest.items()):
+        if idea_id not in existing_frontier:
+            steps = v.get("next_steps")
+            if not steps and v["verdict"] == "partial" and v.get("lessons"):
+                steps = [{"kind": "repair", "step": v["lessons"].strip()[:300], "size": "M"}]
+            if steps:
+                steps_added += memory.add_steps(FRONTIER, idea_id, run_name, steps)
+        if run_name not in seen_runs and v.get("lessons"):
+            text = " ".join(v["lessons"].split())[:memory.CLAIM_CHARS]
+            claims, _ = memory.apply_ops(claims, [{"op": "add", "role": "all", "text": text, "evidence": [run_name]}],
+                                         lambda r: (RUNS / r).is_dir())
+            claims_added += 1
+    if claims:
+        memory.write_jsonl(KNOWLEDGE, claims)
+    rebuild()
+    print(f"backfill: added {steps_added} frontier steps, {claims_added} knowledge claims")
+    return steps_added, claims_added
+
+
+def promote(idea_id: str, dest: str = "") -> Path:
+    """Export the latest working or partial MVP and its sealed tests to a standalone repo folder."""
+    if Path(idea_id).name != idea_id:
+        raise SystemExit("Use an idea ID from the records.")
+    path = RECORDS / "ideas" / f"{idea_id}.md"
+    if not path.is_file():
+        raise SystemExit(f"Unknown idea: {idea_id}")
+    idea = path.read_text(encoding="utf-8")
+    history = re.findall(r"^- \d{4}-\d{2}-\d{2}: run `([^/\\`]+)`:", idea, re.M)
+    previous = next((RUNS / h for h in reversed(history) if (RUNS / h / "mvp").is_dir()
+                     and read_optional(RUNS / h / "result.json", {}).get("verdict") in ("works", "partial")), None)
+    if not previous:
+        raise SystemExit(f"No works or partial run found for {idea_id}")
+    out = Path(os.path.expanduser(dest)) if dest else HERE.parent / idea_id
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit(f"Destination already exists and is not empty: {out}")
+    skip = shutil.ignore_patterns("_*", "__pycache__", "*.pyc", ".venv", "_download", "_data", "build")
+    shutil.copytree(previous / "mvp", out, ignore=lambda d, names: skip(d, names) | watch.skip_big(d, names), dirs_exist_ok=True)
+    if (previous / "referee" / "tests").is_dir():
+        shutil.copytree(previous / "referee" / "tests", out / "tests",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"), dirs_exist_ok=True)
+    if not (out / "README.md").exists():
+        title = (re.search(r"^title: (.*)$", idea, re.M) or [None, idea_id])[1]
+        body = (out / "REPORT.md").read_text(encoding="utf-8") if (out / "REPORT.md").exists() else idea
+        (out / "README.md").write_text(f"# {title}\n\nPromoted from rigour run `{previous.name}`.\n\n{body}", encoding="utf-8")
+    if not (out / "pyproject.toml").exists():
+        (out / "pyproject.toml").write_text(
+            f'[project]\nname = "{idea_id}"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n', encoding="utf-8")
+    if not (out / ".git").exists():
+        subprocess.run(["git", "init", "-q"], cwd=out, check=False)
+    path.write_text(idea.rstrip("\n") + f"\n- {now('%Y-%m-%d')}: promoted `{previous.name}` to `{out}`.\n", encoding="utf-8")
+    rebuild()
+    print(f"Promoted {idea_id} ({previous.name}) -> {out}")
+    return out
+
+
 if __name__ == "__main__":
     cmd, *args = sys.argv[1:] or ["help"]
     num = lambda i, d: float(args[i]) if len(args) > i else d  # noqa: E731
@@ -1170,6 +1368,7 @@ if __name__ == "__main__":
     {"init": init, "scout": lambda: scout(rest, t), "run": lambda: run_idea(args[0]),
      "resume": lambda: advance(args[0]), "stats": lambda: stats(int(num(0, 30))),
      "canary": lambda: canary(int(num(0, 1))), "calibration": calibration, "usage": lambda: usage(args[:1] == ["now"]),
+     "backfill": backfill, "promote": lambda: promote(args[0], args[1] if len(args) > 1 else ""),
      "auto": lambda: session(" ".join(args[1:]), cycles=int(num(0, 3))),
      "night": lambda: session(" ".join(args[1:]), minutes=num(0, 60)),
      "synthesise": lambda: synthesise(), "schedule": lambda: schedule(args[0], args[1] if len(args) > 1 else "60"),
