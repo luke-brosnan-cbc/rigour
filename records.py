@@ -8,10 +8,13 @@ Links between ideas (helps, related, blocked_by) must point at files that exist.
 """
 from __future__ import annotations
 
+import csv
+import html
 import json
 import re
 import sqlite3
 import sys
+from collections import Counter
 from pathlib import Path
 
 import memory
@@ -141,6 +144,94 @@ def search(root: Path, query: str, k: int = 5, budget: int = 1500) -> str:
     return "".join(f"- {p} ({t}): {' '.join(s.split())}\n" for p, t, s in hits)[:budget]
 
 
+def dashboard(root: Path, ideas: dict) -> str:
+    """Self-contained static HTML review dashboard (no external assets)."""
+    esc = html.escape
+    hist = memory.history(root / "runs") if (root / "runs").is_dir() else {}
+    metrics = list(csv.DictReader(open(root / "metrics.csv", encoding="utf-8"))) if (root / "metrics.csv").exists() else []
+    cal = list(csv.DictReader(open(root / "calibration.csv", encoding="utf-8"))) if (root / "calibration.csv").exists() else []
+    total_usd = sum(float(m["cost_usd"] or 0) for m in metrics)
+    total_rew = sum(r["reward"] for runs in hist.values() for r in runs)
+    pos_cal = [c for c in cal if (c.get("kind") or "positive") == "positive"]
+    neg_cal = [c for c in cal if c.get("kind") == "negative"]
+    counts = Counter(m["status"] for m in ideas.values())
+
+    rows_html = []
+    order = lambda kv: (STATUSES.index(kv[1]["status"]) if kv[1]["status"] in STATUSES else 9, kv[0])  # noqa: E731
+    for i, m in sorted(ideas.items(), key=order):
+        if m["status"] == "dropped":
+            continue
+        runs = hist.get(i, [])
+        last = runs[-1] if runs else None
+        verdict = f"{last['verdict']} ({last['reward']:.2f})" if last else "-"
+        cmd = (f"py loop.py promote {i}" if m["status"] == "prototype"
+               else f"py loop.py resume {i}" if last and last["verdict"] in ("works", "partial")
+               else f"py loop.py run {i}")
+        rows_html.append(
+            f'<tr data-status="{esc(m["status"])}">'
+            f'<td><span class="badge {esc(m["status"])}">{esc(m["status"])}</span></td>'
+            f'<td><a href="ideas/{esc(i)}.md"><b>{esc(i)}</b></a><div class="sub">{esc(m["title"])}</div></td>'
+            f'<td>{esc(", ".join(m["tags"]))}</td>'
+            f'<td>{esc(", ".join(m["problems"]))}</td>'
+            f'<td>{esc(verdict)}</td>'
+            f'<td><button class="copy" data-cmd="{esc(cmd)}">{esc(cmd.split()[2])}</button></td></tr>'
+        )
+
+    role_rows = []
+    by_role: dict[str, list[dict]] = {}
+    for m in metrics:
+        by_role.setdefault(m["role"], []).append(m)
+    for role, ms in sorted(by_role.items()):
+        usd = sum(float(x["cost_usd"] or 0) for x in ms)
+        secs = sorted(int(x["seconds"] or 0) for x in ms)
+        role_rows.append(f"<tr><td>{esc(role)}</td><td>{len(ms)}</td><td>${usd:.2f}</td><td>{secs[len(secs)//2]}s</td></tr>")
+
+    cal_txt = (f"{sum(c['caught']=='True' for c in pos_cal)}/{len(pos_cal)} caught" if pos_cal else "-") + (
+        f" | {sum(c['caught']=='True' for c in neg_cal)}/{len(neg_cal)} spared" if neg_cal else "")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>rigour dashboard</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;max-width:1180px;margin:24px auto;padding:0 16px;color:#111;background:#fafafa}}
+h1{{margin:0 0 16px}} .cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}}
+.card{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:12px 14px}} .card .k{{font-size:12px;color:#666}}
+.card .v{{font-size:22px;font-weight:700;margin-top:4px}} .filters{{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}}
+.filters button,.copy{{border:1px solid #d1d5db;background:#fff;border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px}}
+.filters button.on{{background:#111;color:#fff;border-color:#111}}
+table{{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;margin-bottom:24px}}
+th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #eee;font-size:13px;vertical-align:top}} th{{background:#f3f4f6}}
+.sub{{color:#555;font-size:12px;margin-top:2px}} .badge{{padding:2px 7px;border-radius:10px;font-size:11px;font-weight:600}}
+.prototype,.in-use{{background:#dcfce7;color:#166534}} .idea,.exploring{{background:#dbeafe;color:#1e40af}} .parked{{background:#fef3c7;color:#92400e}}
+</style></head><body>
+<h1>rigour dashboard</h1>
+<div class="cards">
+  <div class="card"><div class="k">Prototypes / In-use</div><div class="v">{counts['prototype'] + counts['in-use']}</div></div>
+  <div class="card"><div class="k">Open ideas</div><div class="v">{counts['idea'] + counts['exploring']}</div></div>
+  <div class="card"><div class="k">Parked / Dropped</div><div class="v">{counts['parked']} / {counts['dropped']}</div></div>
+  <div class="card"><div class="k">Spend / Reward</div><div class="v">${total_usd:.2f} / {total_rew:.1f}</div></div>
+  <div class="card"><div class="k">Canaries</div><div class="v" style="font-size:16px">{esc(cal_txt)}</div></div>
+</div>
+<div class="filters">
+  <button class="on" data-f="all">All live</button>
+  <button data-f="prototype">Prototypes</button>
+  <button data-f="idea">Ideas</button>
+  <button data-f="parked">Parked</button>
+  <input id="q" placeholder="Filter by text..." style="padding:4px 8px;border:1px solid #d1d5db;border-radius:6px;font-size:12px;min-width:220px">
+</div>
+<table id="ideas"><thead><tr><th>Status</th><th>Idea</th><th>Tags</th><th>Problems</th><th>Latest run</th><th>Action</th></tr></thead>
+<tbody>{"".join(rows_html)}</tbody></table>
+<h2>Role spend &amp; latency</h2>
+<table><thead><tr><th>Role</th><th>Calls</th><th>USD</th><th>Median time</th></tr></thead><tbody>{"".join(role_rows)}</tbody></table>
+<script>
+let cur="all"; const rows=[...document.querySelectorAll("#ideas tbody tr")];
+function apply(){{const q=document.getElementById("q").value.toLowerCase();
+  rows.forEach(r=>{{const ok=(cur==="all"||r.dataset.status===cur)&&r.textContent.toLowerCase().includes(q);r.style.display=ok?"":"none";}});}}
+document.querySelectorAll(".filters button").forEach(b=>b.onclick=()=>{{
+  document.querySelectorAll(".filters button").forEach(x=>x.classList.remove("on")); b.classList.add("on"); cur=b.dataset.f; apply();}});
+document.getElementById("q").oninput=apply;
+document.querySelectorAll(".copy").forEach(b=>b.onclick=()=>{{navigator.clipboard&&navigator.clipboard.writeText(b.dataset.cmd);
+  const old=b.textContent; b.textContent="copied"; setTimeout(()=>b.textContent=old,900);}});
+</script></body></html>"""
+
+
 def build(root: Path) -> int:
     if (root / "links.json").exists():
         PREFIXES.update(json.loads((root / "links.json").read_text(encoding="utf-8")))
@@ -152,6 +243,7 @@ def build(root: Path) -> int:
         (root / "KNOWLEDGE.md").write_text(memory.render_knowledge(memory.read_jsonl(root / "knowledge.jsonl")), encoding="utf-8")
     g = graph(ideas)
     (root / "graph.json").write_text(json.dumps(g, indent=1), encoding="utf-8")
+    (root / "DASHBOARD.html").write_text(dashboard(root, ideas), encoding="utf-8")
     index_search(root, ideas)
     print(f"{len(ideas)} ideas, {len(g['nodes'])} nodes, {len(g['edges'])} edges")
     for p in problems:
