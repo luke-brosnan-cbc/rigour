@@ -93,6 +93,9 @@ KNOWLEDGE = RECORDS / "knowledge.jsonl"
 ROLE_LIMITS = {"precheck": (5, 0.20), "triage": (5, 0.20), "synth": (5, 0.30),
                "novelty1": (15, 0.80), "novelty2": (15, 0.80), "tiebreak": (15, 0.80),
                "scout": (20, 2.50), "referee_spec": (20, 2.00), "referee_judge": (20, 1.50), "builder": (30, 1.50)}
+CLI = {"claude": "claude", "codex": "codex", "agy": "agy"}  # agent kind -> command
+AGY_ROLES = {"scout", "novelty1", "novelty2", "tiebreak", "triage", "synth"}  # no shell: agy's sandbox cannot see Python
+CAPPED: dict[str, str] = {}  # agent -> why; refreshed only before new work, so an agent cannot change in the middle of a run
 IDLE_MINUTES = 8  # no output for this long: a hung download, install or test run
 
 
@@ -123,12 +126,13 @@ def over_budget(session_start: str) -> str:
         return f"session budget of {b['session_usd']} USD reached"
     if b.get("day_usd") and spent(now("%Y-%m-%d")) >= b["day_usd"]:
         return f"daily budget of {b['day_usd']} USD reached"
-    for agent, (five, seven, _) in latest_usage().items():
-        if b.get("five_hour_pct") and five and float(five) >= b["five_hour_pct"]:
-            return f"{agent} is at {five}% of its 5-hour limit (cap {b['five_hour_pct']}%)"
-        if b.get("seven_day_pct") and seven and float(seven) >= b["seven_day_pct"]:
-            return f"{agent} is at {seven}% of its weekly limit (cap {b['seven_day_pct']}%)"
-    return ""
+    CAPPED.clear()
+    for agent, (five, seven, date) in latest_usage().items():
+        for pct, key, label, hours in ((five, "five_hour_pct", "5-hour", 5), (seven, "seven_day_pct", "weekly", 7 * 24)):
+            fresh = date >= (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")  # older: the window has reset
+            if b.get(key) and pct and float(pct) >= b[key] and fresh:
+                CAPPED[agent] = f"{agent} is at {pct}% of its {label} limit (cap {b[key]}%)"
+    return next((CAPPED[agent] for agent in usage_accounts() if agent in CAPPED), "")  # only if no fallback took over
 
 
 def parse_claude(stdout: str) -> dict:
@@ -183,10 +187,48 @@ def codex_usage(codex_home: str, since: float, output: str = "") -> dict:
     return {"five": "", "seven": "", "resets": {}}
 
 
+def parse_agy(stdout: str) -> dict:
+    """The final result of Antigravity's stream-json events, with Claude's field names. It reports tokens but no cost."""
+    res = {}
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("event") == "result":
+            res = event.get("result") or {}
+    us = res.get("usage") or {}
+    return {"is_error": res.get("status") != "SUCCESS",
+            "usage": {"input_tokens": us.get("input_tokens"), "output_tokens": us.get("output_tokens"),
+                      "cache_read_input_tokens": us.get("cache_read_tokens")}}
+
+
+def agy_usage(env: dict, model: str = "gemini") -> dict:
+    """Subscription usage from `agy usage`, which makes no model call. Gemini and third-party models have separate limits."""
+    try:
+        p = subprocess.run([shutil.which("agy") or "agy", "usage", "--output-format", "json"], env=env, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=60, stdin=subprocess.DEVNULL)
+        groups = json.loads(p.stdout)["command"]["data"]["groups"]
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, KeyError, TypeError):
+        return {"five": "", "seven": "", "resets": {}}
+    prefix = "gemini-" if model.startswith("gemini") else "3p-"
+    buckets = {b["window"]: b for g in groups for b in g["buckets"] if b["id"].startswith(prefix)}
+    pct = lambda w: round(100 * (1 - buckets[w].get("remaining_fraction", 0)), 1) if w in buckets else ""  # noqa: E731
+    return {"five": pct("5h"), "seven": pct("weekly"),
+            "resets": {name: datetime.fromisoformat(buckets[w]["reset_time"]).timestamp()
+                       for name, w in (("five_hour", "5h"), ("seven_day", "weekly")) if buckets.get(w, {}).get("reset_time")}}
+
+
 def role_cfg(role: str) -> dict:
-    r = dict(CFG["roles"][role])
-    if CFG["agents"][r["agent"]]["kind"] == "codex" and not shutil.which("codex"):
-        r["agent"] = CFG["fallback"]["codex"]
+    """The role's settings. If its agent is not installed or is over a usage cap, `fallback` replaces the agent:
+    either an agent name, or settings such as {"agent": "claude-a", "model": "sonnet"}."""
+    r, tried = dict(CFG["roles"][role]), set()
+    while r["agent"] not in tried and (fallback := CFG.get("fallback", {}).get(r["agent"])):
+        cli = CLI.get(CFG["agents"][r["agent"]]["kind"])
+        if r["agent"] not in CAPPED and (not cli or shutil.which(cli)):
+            break
+        tried.add(r["agent"])
+        r |= {"agent": fallback} if isinstance(fallback, str) else fallback
     return r
 
 
@@ -292,7 +334,20 @@ def call(role: str, cwd: Path, task: str = "", tools: list[str] | None = None) -
     if any(tool in R for tool in tools):
         add_r_to_path(env)
     max_usd = r.get("max_usd", max_usd)
-    if a["kind"] == "claude":
+    stdin = None
+    if a["kind"] == "agy":
+        # Antigravity: a separate home folder in config.json keeps your rules, skills and hooks out of the session.
+        # The deny rules hold for its file tools and its terminal: a checker must not read the answers in the records.
+        if role not in AGY_ROLES:
+            raise SystemExit(f"{role}: agy supports only {sorted(AGY_ROLES)} (its sandbox cannot run Python)")
+        private = [RECORDS / "ideas", RECORDS / "journal", RECORDS / "DIGEST.md", RECORDS / "INDEX.md", HERE / ".sealed"]
+        settings = {"allowNonWorkspaceAccess": False,
+                    "permissions": {"deny": [f"read_file({p.resolve().as_posix()})" for p in private]}}
+        cmd = [shutil.which("agy") or "agy", "--mode", "auto", "--disable-slash-commands", "--settings", json.dumps(settings),
+               "--model", r["model"], "--effort", r.get("effort", "medium"),
+               "--input-format", "stream-json", "--output-format", "stream-json"]
+        stdin = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+    elif a["kind"] == "claude":
         # --safe-mode: no CLAUDE.md, memory, hooks or plugins. --restricted: file tools stay inside cwd.
         cmd = ["claude", "-p", "Do the task in your instructions. Work in the current folder.",
                "--append-system-prompt", prompt, "--no-session-persistence", "--safe-mode", "--restricted",
@@ -304,10 +359,11 @@ def call(role: str, cwd: Path, task: str = "", tools: list[str] | None = None) -
         if max_usd:
             cmd += ["--max-budget-usd", str(max_usd)]
     else:
-        # Codex: give it its own CODEX_HOME in config.json so your AGENTS.md is not loaded. Sessions are saved there
-        # (no --ephemeral) because that is where Codex records its usage limits.
+        # Codex: these flags keep out your config, hooks, plugins and skills. Only its own CODEX_HOME in config.json keeps
+        # out your AGENTS.md. Sessions are saved (no --ephemeral) because that is where Codex records its usage limits.
         # workspace-write limits writes to cwd; reads are not confined. The prompt goes in on stdin ("-").
         cmd = [shutil.which("codex") or "codex", "exec", "--skip-git-repo-check", "--ignore-rules",
+               "--ignore-user-config", "--disable", "hooks", "--disable", "plugins", "-c", "skills.include_instructions=false",
                "-s", "workspace-write", "-C", str(cwd),
                "-c", 'web_search="live"' if any(t in WEB for t in tools) else 'web_search="disabled"',
                "-c", f'model_reasoning_effort="{r.get("effort", "medium")}"']
@@ -316,13 +372,15 @@ def call(role: str, cwd: Path, task: str = "", tools: list[str] | None = None) -
         if r.get("model") not in (None, "", "default"):
             cmd += ["-m", r["model"]]
         cmd.append("-")
+        stdin = prompt
     print(f"  [{role}: {r['agent']}/{r['model']}] in {cwd.name}", flush=True)
     t0 = time.time()
     log = cwd / f"_{role}.log"  # written as the call runs, so a killed call still leaves its transcript
-    code, out, err, killed = watch.run_watched(cmd, cwd, env, log, minutes, IDLE_MINUTES,
-                                               None if a["kind"] == "claude" else prompt)
+    code, out, err, killed = watch.run_watched(cmd, cwd, env, log, minutes, IDLE_MINUTES, stdin)
     if a["kind"] == "claude":
         u = parse_claude(out)
+    elif a["kind"] == "agy":
+        u = {"result": parse_agy(out), **agy_usage(env, r["model"])}
     else:
         u = codex_usage(env.get("CODEX_HOME") or os.path.expanduser("~/.codex"), t0, err + "\n" + out)
     log_metrics(cwd, role, r, u, time.time() - t0, out + err, error=killed)
@@ -336,7 +394,7 @@ def call(role: str, cwd: Path, task: str = "", tools: list[str] | None = None) -
         raise SystemExit(f"{role} ({r['agent']}) stopped: {why}; see {log}")
     # shortcut: matches the limit message text, which the CLIs may change; check _<role>.log if a stop looks wrong
     failed = code != 0 or u.get("result", {}).get("is_error")
-    if failed and re.search(r"usage limit|rate limit|limit reached|out of (extra )?usage", out[-2000:] + err[-2000:], re.I):
+    if failed and re.search(r"usage limit|rate limit|limit reached|quota|out of (extra )?usage", out[-2000:] + err[-2000:], re.I):
         raise Stop(f"{r['agent']} hit a usage limit during {role}")
     if code:
         raise SystemExit(f"{role} ({r['agent']}) failed (exit {code}; a max_usd of {max_usd} can end a call early); see {log}")
@@ -381,6 +439,8 @@ def usage(probe: bool = False) -> None:
                                     "--no-session-persistence", "--safe-mode", "--output-format", "stream-json", "--verbose"],
                                    env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
                 u = parse_claude(p.stdout)
+            elif a["kind"] == "agy":
+                u = agy_usage(env)
             else:
                 cmd = [shutil.which("codex") or "codex", "exec", "--skip-git-repo-check", "--ignore-rules", "-s", "read-only", "-"]
                 p = subprocess.run(cmd, input="Reply with the single word ok.", env=env, capture_output=True, text=True,
@@ -522,21 +582,22 @@ def novelty(run: Path, idea_text: str, roles=("novelty1", "novelty2"), task: str
 
 
 def check_independence() -> None:
-    """Every role is always a separate, fresh, isolated session. `independence` can demand more: a different model or account."""
+    """Every role is always a separate, fresh, isolated session. `independence` can demand more: a different model or account.
+    Raises Stop, not SystemExit: a fallback can cause this, and that must not park the idea."""
     level = CFG.get("independence", "session")
     b, j = role_cfg("builder"), role_cfg("referee_judge")
     if level == "account" and b["agent"] == j["agent"]:
-        raise SystemExit("config independence=account: builder and referee must use different accounts")
+        raise Stop("independence=account: builder and referee must use different accounts")
     if level == "model" and (b["agent"], b["model"]) == (j["agent"], j["model"]):
-        raise SystemExit("config independence=model: builder and referee must differ in model or account")
+        raise Stop("independence=model: builder and referee must differ in model or account")
 
 
 def run_idea(idea_id: str) -> Path:
     idea = (RECORDS / "ideas" / f"{idea_id}.md").read_text(encoding="utf-8")
     track = track_of(idea)
+    check_independence()
     run = RUNS / f"{now()}-{idea_id}"
     run.mkdir(parents=True)
-    check_independence()
 
     nov = {}
     if track in ADOPT:  # novelty does not gate an adoption track, and the scout already searched prior art
@@ -890,8 +951,9 @@ CALIBRATION_FIELDS = ["date", "canary", "agent", "verdict", "caught", "confidenc
 
 
 def dropped_ideas() -> list[Path]:
-    return [p for p in (RECORDS / "ideas").glob("*.md")
-            if re.search(r"^status: dropped$", p.read_text(encoding="utf-8"), re.M)]
+    """Dropped ideas that a run found to exist already. Others were dropped for cost, data or overlap: "novel" is right there."""
+    return [p for p in (RECORDS / "ideas").glob("*.md") if re.search(r"^status: dropped$", text := p.read_text(encoding="utf-8"), re.M)
+            and re.search(r"^- \d{4}-\d{2}-\d{2}: run `[^`]+`: exists\b", text, re.M)]
 
 
 def novel_ideas() -> list[Path]:
@@ -1365,11 +1427,15 @@ if __name__ == "__main__":
     cmd, *args = sys.argv[1:] or ["help"]
     num = lambda i, d: float(args[i]) if len(args) > i else d  # noqa: E731
     t, rest = split_track(" ".join(args if cmd == "scout" else args[1:]))
-    {"init": init, "scout": lambda: scout(rest, t), "run": lambda: run_idea(args[0]),
-     "resume": lambda: advance(args[0]), "stats": lambda: stats(int(num(0, 30))),
-     "canary": lambda: canary(int(num(0, 1))), "calibration": calibration, "usage": lambda: usage(args[:1] == ["now"]),
-     "backfill": backfill, "promote": lambda: promote(args[0], args[1] if len(args) > 1 else ""),
-     "auto": lambda: session(" ".join(args[1:]), cycles=int(num(0, 3))),
-     "night": lambda: session(" ".join(args[1:]), minutes=num(0, 60)),
-     "synthesise": lambda: synthesise(), "schedule": lambda: schedule(args[0], args[1] if len(args) > 1 else "60"),
-     "unschedule": unschedule}.get(cmd, lambda: print(__doc__))()
+    commands = {"init": init, "scout": lambda: scout(rest, t), "run": lambda: run_idea(args[0]),
+                "resume": lambda: advance(args[0]), "stats": lambda: stats(int(num(0, 30))),
+                "canary": lambda: canary(int(num(0, 1))), "calibration": calibration, "usage": lambda: usage(args[:1] == ["now"]),
+                "backfill": backfill, "promote": lambda: promote(args[0], args[1] if len(args) > 1 else ""),
+                "auto": lambda: session(" ".join(args[1:]), cycles=int(num(0, 3))),
+                "night": lambda: session(" ".join(args[1:]), minutes=num(0, 60)),
+                "synthesise": lambda: synthesise(), "schedule": lambda: schedule(args[0], args[1] if len(args) > 1 else "60"),
+                "unschedule": unschedule}
+    try:
+        commands.get(cmd, lambda: print(__doc__))()
+    except Stop as e:
+        sys.exit(f"Stopped: {e}")

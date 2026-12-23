@@ -17,7 +17,11 @@ $env:CODEX_HOME = "$HOME\.codex-rigour"
 codex login
 ```
 
-If a role uses Codex and Codex is not on the PATH, that role uses the `fallback` agent.
+rigour starts Codex without your config, hooks, plugins and skills. Codex always loads the `AGENTS.md` in its home folder, so only a separate home keeps that file out. If you change your Codex account, log in again in this folder too.
+
+Antigravity is also optional. It adds the Gemini models. Install the `agy` CLI and log in once with `agy login`. The default `agy` agent sets its home folder to `~/.agy-rigour`, so your global rules, skills and hooks do not load. On Windows, your normal login works there. If agy asks for a login on another system, run `agy login` with `HOME` set to that folder.
+
+Antigravity can take these roles: `scout`, `novelty1`, `novelty2`, `tiebreak`, `triage` and `synth`. The other roles run Python, and on Windows the agy sandbox hides a Python that is installed in your user profile. rigour also blocks agy from the idea files, the journal and the sealed tests, so a checker cannot read the answers.
 
 ### 2. Add a second Claude account (optional)
 
@@ -64,8 +68,8 @@ Settings that hold a set of values (`roles`, `agents`, `budget`) merge one level
 |---|---|---|
 | `records` | `~/research-records` | The records folder or git remote |
 | `roles` | see the file | The agent, model, effort, skills and limits (`minutes`, `max_usd`) for each role |
-| `agents` | `claude-a`, `claude-b`, `codex`, `local` | Each agent's kind (`claude`, `codex` or `openai_compat`) and its settings |
-| `fallback` | `{"codex": "claude-b"}` | The agent to use when Codex is not installed |
+| `agents` | `claude-a`, `claude-b`, `codex`, `agy`, `local` | Each agent's kind (`claude`, `codex`, `agy` or `openai_compat`) and its settings |
+| `fallback` | Sonnet on `claude-a` for `codex` and `agy` | The agent to use when another agent is not installed or is over a usage cap. See [Fallback](#fallback). |
 | `adoption_tracks` | `[]` | Tracks where novelty does not decide anything |
 | `scout_survivors` | `3` | The maximum number of ideas that one scout keeps |
 | `duplicate_threshold` | `0.45` | The TF-IDF cosine similarity at which a new idea counts as a duplicate |
@@ -96,7 +100,7 @@ Each role is a separate agent: a fresh, isolated session with its own instructio
 | `referee_judge` | Opus | Reviews the test output, reproduces the result and writes the verdict |
 | `synth` | Haiku | Writes the session journal, links and merges ideas, and updates the claim store |
 
-Use `"model": "default"` for Codex's default model. To skip the pre-check or triage, remove that role from `roles`. To run `precheck`, `triage` or `synth` on a local model (Ollama, LM Studio, vLLM) or a cheap OpenAI-compatible API, point those roles at the optional `local` agent (`kind: "openai_compat"`).
+The Claude names `opus`, `sonnet` and `haiku` follow Claude Code's current default for each family. A full name such as `claude-opus-5-6` pins one version. Codex and Antigravity need exact names. `agy models` lists the Gemini names. Write them without the effort, for example `"model": "gemini-4-neon", "effort": "high"`. Use `"model": "default"` for Codex's default model. To skip the pre-check or triage, remove that role from `roles`. To run `precheck`, `triage` or `synth` on a local model (Ollama, LM Studio, vLLM) or a cheap OpenAI-compatible API, point those roles at the optional `local` agent (`kind: "openai_compat"`).
 
 ### Independence
 
@@ -108,7 +112,23 @@ The `independence` setting controls how different the builder and the referee mu
 | `model` | Model or account |
 | `account` | Account, or CLI such as Codex |
 
-A stricter level reduces correlated mistakes. LLM judges tend to prefer output from their own model ([Panickssery et al. 2024](https://arxiv.org/abs/2404.13076)). The sealed tests limit this effect, because the referee writes its tests before it sees the build. The strongest setup uses Codex as the referee and the second novelty check, with Claude as the builder.
+A stricter level reduces correlated mistakes. LLM judges tend to prefer output from their own model ([Panickssery et al. 2024](https://arxiv.org/abs/2404.13076)). The sealed tests limit this effect, because the referee writes its tests before it sees the build. The strongest setup uses three model families. For example, put these roles in `rigour.json`:
+
+| Agent | Roles |
+|---|---|
+| Claude | `scout`, `precheck`, `triage`, `tiebreak`, `builder` |
+| Codex | `novelty2`, `referee_spec`, `referee_judge` |
+| Antigravity (Gemini) | `novelty1`, `synth` |
+
+### Fallback
+
+If an agent is not installed or is over a usage cap, `fallback` replaces it. The value is an agent name, or settings that replace the role's own:
+
+```json
+"fallback": { "codex": { "agent": "claude-a", "model": "sonnet" } }
+```
+
+Use the second form when the two agents have different models. rigour checks the caps before it starts new work, so an agent does not change in the middle of a run. If a fallback breaks the `independence` setting, the session stops and the idea stays untested.
 
 ## Tracks
 
@@ -129,10 +149,10 @@ On a normal track, novelty decides: an idea that already exists stops after the 
 
 `py loop.py run <idea-id>` tests one idea in these steps:
 
-1. Novelty. First, the pre-check searches the free APIs. One Sonnet call reads the hits and can rerun the search with better queries. A clear match stops the idea here. Otherwise, two agents search for prior art in separate sessions. Both get the same hits as a head start. If they disagree, the tie-break model decides. An idea that exists stops here.
+1. Novelty. First, the pre-check searches the free APIs. One cheap call reads the hits and can rerun the search with better queries. A clear match stops the idea here. Otherwise, two agents search for prior art in separate sessions. Both get the same hits as a head start. If they disagree, the tie-break model decides. An idea that exists stops here.
 
    Adoption tracks skip this step.
-2. Triage. One Sonnet call reads the idea, the track's criteria and the novelty results. It decides if a build would teach anything new. For a large project, it judges one slice of the first milestone. It also forecasts the chance that the build works. rigour scores that forecast against the verdict.
+2. Triage. One cheap call reads the idea, the track's criteria and the novelty results. It decides if a build would teach anything new. For a large project, it judges one slice of the first milestone. It also forecasts the chance that the build works. rigour scores that forecast against the verdict.
 3. Referee spec. The referee writes `criteria.md`, `holdout.md` and pytest tests. The tests go in `.sealed/`, outside the builder's folder.
 4. Build. The builder gets the criteria, the related records and up to two related earlier MVPs. It never sees the tests.
 5. Judge. The referee checks the hash of its tests, runs them, reproduces the result and writes `verdict.json`. The verdict proposes up to three next steps, and it says which stored claims the run confirmed or contradicted.
@@ -239,27 +259,27 @@ Each call also has its own limits. These stop a step that hangs or loops:
 | `referee_judge` | 20 | 1.50 |
 | `builder` | 30 | 1.50 |
 
-The limits are about twice the largest call seen so far. To change one, add `minutes` or `max_usd` to that role in `rigour.json`. Claude Code applies `max_usd` with `--max-budget-usd`. Codex reports no cost, so it gets the time limit only. rigour also stops a call after 8 minutes with no output, for example a hung download. A stopped call still writes its log and its row in `metrics.csv`.
+The limits are about twice the largest call seen so far. To change one, add `minutes` or `max_usd` to that role in `rigour.json`. Claude Code applies `max_usd` with `--max-budget-usd`. Codex and Antigravity report no cost, so they get the time limit only. rigour also stops a call after 8 minutes with no output, for example a hung download. A stopped call still writes its log and its row in `metrics.csv`.
 
 Builders may download at most 200 MB. rigour does not copy files over 50 MB into the judge's folder, and it does not commit them. It adds them to the records `.gitignore` instead.
 
-- `session_usd` and `day_usd` use the USD-equivalent that Claude Code reports at list prices. On a subscription, this measures usage and is not a bill. Codex reports no cost, so these caps count Claude calls only.
-- `five_hour_pct` and `seven_day_pct` stop new work when an account reaches that share of its subscription limit.
+- `session_usd` and `day_usd` use the USD-equivalent that Claude Code reports at list prices. On a subscription, this measures usage and is not a bill. Codex and Antigravity report no cost, so these caps count Claude calls only.
+- `five_hour_pct` and `seven_day_pct` apply to each account. When an account reaches that share of its subscription limit, its `fallback` takes over. Without a fallback, new work stops. rigour ignores a 5-hour reading after 5 hours and a weekly reading after 7 days.
 
 If an account reports that it reached its limit, the session stops at once. The idea in progress stays untested and goes first next time.
 
 ```
 py loop.py usage        # the last logged usage per account
-py loop.py usage now    # a fresh reading, from one small call per account
+py loop.py usage now    # a fresh reading, from one small call per account (none for Antigravity)
 ```
 
 `metrics.csv` logs every call: role, agent, model, cost, tokens, web searches and seconds. rigour runs with `--no-session-persistence`. Tools that read Claude Code's session logs, such as ccusage, do not see its calls.
 
 ## Canaries and calibration
 
-A canary is an idea that the records already mark as dropped because it exists. `py loop.py canary 3` removes the prior art and the lessons from three such ideas. Then it asks each novelty agent about them. A correct agent answers "exists".
+A canary is a dropped idea that an earlier run found to exist already. Ideas that were dropped for another reason, such as poor data, are not used. `py loop.py canary 3` removes the prior art and the lessons from three such ideas. Then it asks each novelty agent about them. A correct agent answers "exists".
 
-`py loop.py calibration` prints the catch rate for each agent and model. Canaries measure missed prior art only. They do not measure false alarms on new ideas.
+`py loop.py calibration` prints the catch rate for each agent and model. It also shows how often each agent spares a known-novel idea. An idea that was novel when you built it can have prior art today, so read a missed one before you blame the agent.
 
 ## How agents get context
 
@@ -308,7 +328,7 @@ If a records folder links to repos on a host other than GitHub, add `links.json`
 ## Safety and terms
 
 - Give the loop free, public data only. Never give it credentials or licensed data.
-- Every call runs with `--safe-mode` (none of your CLAUDE.md, memory, hooks or plugins) and `--restricted` (file tools stay in the working folder).
+- Every Claude call runs with `--safe-mode` (none of your CLAUDE.md, memory, hooks or plugins) and `--restricted` (file tools stay in the working folder).
 - The builder can still run Python, and Python can read any file. Run rigour on a machine where that is acceptable, or in a container.
 - Codex's `workspace-write` sandbox limits writes but not reads. A Codex builder could read the sealed tests, so use Codex as a referee.
 - Anthropic allows `claude -p` in your own scripts. Check the current terms for your plan. Use one account per person, and do not share or resell access.

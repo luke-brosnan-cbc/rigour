@@ -2,7 +2,7 @@
 
 <p align="center"><b>An autonomous research loop that tries to kill your ideas before you build them.</b></p>
 
-rigour runs on the Claude Code and Codex CLIs, on the subscriptions you already pay for. It scouts ideas, checks each one against papers, code and products, and builds a small MVP of the survivors. A separate referee then judges each build against tests it wrote and sealed before the build started. Every verdict, test and lesson lands in your own records repo, so the next night starts smarter than the last.
+rigour runs on the Claude Code, Codex and Antigravity (Gemini) CLIs, on the subscriptions you already pay for. It scouts ideas, checks each one against papers, code and products, and builds a small MVP of the survivors. A separate referee then judges each build against tests it wrote and sealed before the build started. Every verdict, test and lesson lands in your own records repo, so the next night starts smarter than the last.
 
 <p align="center"><img src="docs/pipeline.svg" alt="Scout, novelty checks, triage, referee writes sealed tests, builder, referee judges, records repo feeding the next scout" width="900"></p>
 
@@ -22,7 +22,7 @@ rigour is only the engine. Your goals, tracks, settings and results live in a re
 
 ## Get started
 
-You need [Claude Code](https://code.claude.com). [Codex](https://github.com/openai/codex) is optional and adds a second model family for more independent checks. Clone the repo, tell it where your records live, and run:
+You need [Claude Code](https://code.claude.com). [Codex](https://github.com/openai/codex) and [Antigravity](https://antigravity.google/docs/cli/headless) are optional. Each one adds another model family, so the checks are more independent. Clone the repo, tell it where your records live, and run:
 
 ```
 py loop.py init

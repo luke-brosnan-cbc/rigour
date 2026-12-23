@@ -77,7 +77,15 @@
     }
   },
   "fallback": {
-    "codex": "claude-b"
+    "codex": {
+      "agent": "claude-a",
+      "model": "sonnet"
+    },
+    "agy": {
+      "agent": "claude-a",
+      "model": "sonnet"
+    },
+    "claude-b": "claude-a"
   },
   "budget": {
     "session_usd": 5,
@@ -101,6 +109,13 @@
       "kind": "codex",
       "env": {
         "CODEX_HOME": "~/.codex-rigour"
+      }
+    },
+    "agy": {
+      "kind": "agy",
+      "env": {
+        "USERPROFILE": "~/.agy-rigour",
+        "HOME": "~/.agy-rigour"
       }
     },
     "local": {

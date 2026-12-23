@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -57,6 +58,79 @@ def test_over_budget(tmp_path, monkeypatch):
     assert "session budget" in loop.over_budget("2099-01-01 00:00")
     loop.CFG["budget"] = {"session_usd": None, "day_usd": None, "five_hour_pct": 80, "seven_day_pct": 60}
     assert "5-hour limit" in loop.over_budget("2099-01-01 00:00")
+
+
+def _usage_row(rec: Path, agent: str, five: float, seven: float, hours_ago: float = 0) -> None:
+    path = rec / "metrics.csv"
+    if not path.exists():
+        path.write_text(",".join(loop.METRICS) + "\n", encoding="utf-8")
+    date = (datetime.now() - timedelta(hours=hours_ago)).strftime("%Y-%m-%d %H:%M")
+    with path.open("a", encoding="utf-8") as f:
+        f.write(f"{date},r1,novelty1,{agent},m,,1,1,0,0,,1,False,2,{five},{seven}\n")
+
+
+def test_caps_expire_and_fall_back(tmp_path, monkeypatch):
+    rec = _setup_records(tmp_path, monkeypatch)
+    monkeypatch.setattr(loop, "CAPPED", {})
+    monkeypatch.setattr(loop.shutil, "which", lambda name, path=None: name)
+    loop.CFG["budget"] = {"five_hour_pct": 80, "seven_day_pct": 60}
+    loop.CFG["roles"]["novelty1"] = {"agent": "agy", "model": "gemini-4-neon", "effort": "high"}
+    since = "2099-01-01 00:00"
+
+    _usage_row(rec, "claude-a", 95, 10, hours_ago=6)  # its 5-hour window has reset
+    assert loop.over_budget(since) == ""
+    _usage_row(rec, "agy", 90, 10)  # over the cap, and it has a fallback
+    assert loop.over_budget(since) == ""
+    assert loop.role_cfg("novelty1") == {"agent": "claude-a", "model": "sonnet", "effort": "high"}
+    _usage_row(rec, "claude-a", 10, 70)  # over the cap, no fallback left
+    assert "weekly limit" in loop.over_budget(since)
+    _usage_row(rec, "agy", 5, 10)
+    loop.over_budget(since)
+    assert loop.role_cfg("novelty1")["agent"] == "agy"
+
+
+def test_missing_cli_falls_back_without_looping(tmp_path, monkeypatch):
+    _setup_records(tmp_path, monkeypatch)
+    monkeypatch.setattr(loop, "CAPPED", {})
+    monkeypatch.setattr(loop.shutil, "which", lambda name, path=None: None)
+    loop.CFG["fallback"] = {"agy": "codex", "codex": "agy"}
+    loop.CFG["roles"]["scout"] = {"agent": "agy", "model": "gemini-4-neon"}
+    assert loop.role_cfg("scout")["agent"] in ("agy", "codex")
+
+
+def test_agy_call(tmp_path, monkeypatch):
+    rec = _setup_records(tmp_path, monkeypatch)
+    ws = rec / "runs" / "r1" / "novelty-novelty1"
+    ws.mkdir(parents=True)
+    monkeypatch.setattr(loop.shutil, "which", lambda name, path=None: name)
+    loop.CFG["roles"]["novelty1"] = {"agent": "agy", "model": "gemini-4-neon", "effort": "high"}
+    result = {"status": "SUCCESS", "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 30}}
+    seen = {}
+
+    def fake_run(cmd, cwd, env, log, minutes, idle, stdin):
+        seen.update(cmd=cmd, stdin=stdin, home=env["HOME"])
+        return 0, json.dumps({"event": "result", "result": result}) + "\n", "", ""
+
+    usage_reply = {"command": {"data": {"groups": [{"buckets": [
+        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9, "reset_time": "2026-12-30T00:12:42Z"},
+        {"id": "gemini-5h", "window": "5h"},  # a used-up window may leave out the fraction
+        {"id": "3p-5h", "window": "5h", "remaining_fraction": 1}]}]}}}
+    monkeypatch.setattr(loop.watch, "run_watched", fake_run)
+    monkeypatch.setattr(loop.subprocess, "run", lambda *a, **k: mock.Mock(stdout=json.dumps(usage_reply)))
+    loop.call("novelty1", ws)
+    assert "prior-art hunter" in json.loads(seen["stdin"])["message"]["content"]
+    assert seen["home"].endswith(".agy-rigour")
+    denied = json.loads(seen["cmd"][seen["cmd"].index("--settings") + 1])["permissions"]["deny"]
+    assert f"read_file({(rec / 'ideas').resolve().as_posix()})" in denied
+    row = (rec / "metrics.csv").read_text(encoding="utf-8").splitlines()[-1].split(",")
+    assert row[3:5] == ["agy", "gemini-4-neon"] and row[-4:] == ["False", "150", "100", "10.0"]
+
+    result["status"], result["error"] = "ERROR", "Model quota reached"
+    with pytest.raises(loop.Stop):
+        loop.call("novelty1", ws)
+    loop.CFG["roles"]["builder"] = {"agent": "agy", "model": "gemini-4-neon"}
+    with pytest.raises(SystemExit):
+        loop.call("builder", ws)
 
 
 def test_novelty_cascade_skips_novelty2(tmp_path, monkeypatch):
@@ -127,7 +201,10 @@ def test_openai_compat_backend(tmp_path, monkeypatch):
 
 def test_canary_positive_and_negative(tmp_path, monkeypatch):
     rec = _setup_records(tmp_path, monkeypatch)
-    _write_idea(rec, "old-dup", "Old dropped idea", status="dropped", tags="cv")
+    old = _write_idea(rec, "old-dup", "Old dropped idea", status="dropped", tags="cv")
+    old.write_text(old.read_text(encoding="utf-8") + "\n- 2026-11-20: run `20261120-0910-old-dup`: exists. Novelty ().\n", encoding="utf-8")
+    _write_idea(rec, "bad-data", "Dropped because the data is unreliable", status="dropped", tags="cv")
+    assert loop.dropped_ideas() == [old]
     _write_idea(rec, "good-proto", "Genuine new prototype", status="prototype", tags="cv")
     monkeypatch.setattr(loop, "precheck", lambda run, idea: None)
 
