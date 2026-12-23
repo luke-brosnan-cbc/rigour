@@ -252,7 +252,7 @@ Each call also has its own limits. These stop a step that hangs or loops:
 | Role | Minutes | USD-equivalent |
 |---|---|---|
 | `precheck`, `triage` | 5 | 0.20 |
-| `synth` | 5 | 0.30 |
+| `synth` | 15 | 0.30 |
 | `novelty1`, `novelty2`, `tiebreak` | 15 | 0.80 |
 | `scout` | 20 | 2.50 |
 | `referee_spec` | 20 | 2.00 |

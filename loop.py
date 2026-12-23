@@ -90,7 +90,7 @@ FRONTIER = RECORDS / "frontier.jsonl"
 KNOWLEDGE = RECORDS / "knowledge.jsonl"
 # (minutes, max_usd) per role, about twice the largest call seen so far. A role's own "minutes" and "max_usd"
 # settings override these. max_call_minutes stays the ceiling. Codex reports no cost, so it gets the time limit only.
-ROLE_LIMITS = {"precheck": (5, 0.20), "triage": (5, 0.20), "synth": (5, 0.30),
+ROLE_LIMITS = {"precheck": (5, 0.20), "triage": (5, 0.20), "synth": (15, 0.30),
                "novelty1": (15, 0.80), "novelty2": (15, 0.80), "tiebreak": (15, 0.80),
                "scout": (20, 2.50), "referee_spec": (20, 2.00), "referee_judge": (20, 1.50), "builder": (30, 1.50)}
 CLI = {"claude": "claude", "codex": "codex", "agy": "agy"}  # agent kind -> command
@@ -1109,10 +1109,9 @@ def session(topic: str = "", cycles: int | None = None, minutes: float | None = 
         return  # no synthesis call when the account is out of usage
     print(f"Session ends: {over_budget(stamp) or 'time or cycles used up'}")
     write_session_report(start)
+    commit("session report")  # before the synthesis, which can fail
     if CFG.get("auto_synthesis", False):
         synthesise(start)
-    else:
-        commit("session report")
 
 
 def write_session_report(since: datetime) -> None:
