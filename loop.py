@@ -96,11 +96,20 @@ ROLE_LIMITS = {"precheck": (5, 0.20), "triage": (5, 0.20), "synth": (15, 0.30),
 CLI = {"claude": "claude", "codex": "codex", "agy": "agy"}  # agent kind -> command
 AGY_ROLES = {"scout", "novelty1", "novelty2", "tiebreak", "triage", "synth"}  # no shell: agy's sandbox cannot see Python
 CAPPED: dict[str, str] = {}  # agent -> why; refreshed only before new work, so an agent cannot change in the middle of a run
+LIMITED: dict[str, float] = {}  # agent -> when it refused a call because of its usage limit
 IDLE_MINUTES = 8  # no output for this long: a hung download, install or test run
 
 
 class Stop(Exception):
     """End the session cleanly (usage limit or budget), without blaming the idea in progress."""
+
+
+class LimitReached(Stop):
+    """An account refused a call. A session goes on if a fallback can take over."""
+
+    def __init__(self, agent: str, why: str):
+        super().__init__(f"{agent} {why}")
+        LIMITED[agent] = time.time()
 
 
 def spent(since: str) -> float:
@@ -132,6 +141,7 @@ def over_budget(session_start: str) -> str:
             fresh = date >= (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")  # older: the window has reset
             if b.get(key) and pct and float(pct) >= b[key] and fresh:
                 CAPPED[agent] = f"{agent} is at {pct}% of its {label} limit (cap {b[key]}%)"
+    CAPPED.update({agent: f"{agent} reached its usage limit" for agent, t in LIMITED.items() if time.time() - t < 5 * 3600})
     return next((CAPPED[agent] for agent in usage_accounts() if agent in CAPPED), "")  # only if no fallback took over
 
 
@@ -388,14 +398,14 @@ def call(role: str, cwd: Path, task: str = "", tools: list[str] | None = None) -
     price = f"USD-equivalent ${cost:.3f}" if cost is not None else "USD-equivalent unavailable"
     print(f"  [{role} {'stopped: ' + killed if killed else 'complete'}] {r['agent']} | {usage_text(u['five'], u['seven'])} | {price}", flush=True)
     if u.get("status", "allowed") not in ("allowed", "allowed_warning"):  # warning = near the limit, still usable
-        raise Stop(f"{r['agent']} reports its usage limit as '{u['status']}' during {role}")
+        raise LimitReached(r["agent"], f"reports its usage limit as '{u['status']}' during {role}")
     if killed:
         why = f"no output for {IDLE_MINUTES} minutes" if killed == "idle" else f"over its {minutes}-minute limit"
         raise SystemExit(f"{role} ({r['agent']}) stopped: {why}; see {log}")
     # shortcut: matches the limit message text, which the CLIs may change; check _<role>.log if a stop looks wrong
     failed = code != 0 or u.get("result", {}).get("is_error")
     if failed and re.search(r"usage limit|rate limit|limit reached|quota|out of (extra )?usage", out[-2000:] + err[-2000:], re.I):
-        raise Stop(f"{r['agent']} hit a usage limit during {role}")
+        raise LimitReached(r["agent"], f"hit a usage limit during {role}")
     if code:
         raise SystemExit(f"{role} ({r['agent']}) failed (exit {code}; a max_usd of {max_usd} can end a call early); see {log}")
 
@@ -1068,40 +1078,46 @@ def session(topic: str = "", cycles: int | None = None, minutes: float | None = 
     try:
         while go() and (cycles is None or c < cycles):
             c += 1
-            print(f"=== cycle {c}" + (f", {round((deadline - time.time()) / 60)} min left" if minutes else "")
-                  + f", ${spent(stamp):.2f} Claude USD-equivalent so far", flush=True)
-            print_usage()
-            if c % 3 == 0:
-                for case in canary(candidates=canary_pool):
-                    canary_pool.remove(case)
-            queue = untested(track)
-            if len(queue) < 2 and go():
-                scout(topic, track)
-                queue = untested(track)
-            hist = memory.history(RUNS)
-            items = [{"id": i, "idea": i, "kind": "test"} for i in queue]
-            items += [s for s in open_steps(track) if steps_done[s["idea"]] < memory.MAX_STEPS_PER_SESSION]
-            if not items or not go():
-                break
-            item = memory.choose(items, hist, sum(len(memory.judged(hist, i)) for i in hist))
-            print(f"   next: {item['id']} ({item['kind']})" + (f": {item['step'][:120]}" if item["kind"] != "test" else ""))
             try:
-                if item["kind"] == "test":
-                    run_idea(item["idea"])
-                else:
-                    steps_done[item["idea"]] += 1
-                    done = advance(item["idea"], item)
-                    memory.close_steps(FRONTIER, "done", item_id=item["id"], run=done.name,
-                                       value=memory.reward(read_json(done / "result.json")))
-                    if memory.plateau(memory.history(RUNS), item["idea"]):
-                        mark_plateau(item["idea"])
-            except (SystemExit, subprocess.TimeoutExpired) as e:  # one failed run must not stop the night
-                print(f"  run failed: {e}")
-                failed = RUNS / f"{now()}-{item['idea']}-error"
-                failed.mkdir(parents=True, exist_ok=True)
-                record(item["idea"], failed, {"verdict": "error", "lessons": f"Run error: {e}"})
-                if item["kind"] != "test":  # not retried automatically: a human looks at the log first
-                    memory.close_steps(FRONTIER, "error", item_id=item["id"], run=failed.name)
+                print(f"=== cycle {c}" + (f", {round((deadline - time.time()) / 60)} min left" if minutes else "")
+                      + f", ${spent(stamp):.2f} Claude USD-equivalent so far", flush=True)
+                print_usage()
+                if c % 3 == 0:
+                    for case in canary(candidates=canary_pool):
+                        canary_pool.remove(case)
+                queue = untested(track)
+                if len(queue) < 2 and go():
+                    scout(topic, track)
+                    queue = untested(track)
+                hist = memory.history(RUNS)
+                items = [{"id": i, "idea": i, "kind": "test"} for i in queue]
+                items += [s for s in open_steps(track) if steps_done[s["idea"]] < memory.MAX_STEPS_PER_SESSION]
+                if not items or not go():
+                    break
+                item = memory.choose(items, hist, sum(len(memory.judged(hist, i)) for i in hist))
+                print(f"   next: {item['id']} ({item['kind']})" + (f": {item['step'][:120]}" if item["kind"] != "test" else ""))
+                try:
+                    if item["kind"] == "test":
+                        run_idea(item["idea"])
+                    else:
+                        steps_done[item["idea"]] += 1
+                        done = advance(item["idea"], item)
+                        memory.close_steps(FRONTIER, "done", item_id=item["id"], run=done.name,
+                                           value=memory.reward(read_json(done / "result.json")))
+                        if memory.plateau(memory.history(RUNS), item["idea"]):
+                            mark_plateau(item["idea"])
+                except (SystemExit, subprocess.TimeoutExpired) as e:  # one failed run must not stop the night
+                    print(f"  run failed: {e}")
+                    failed = RUNS / f"{now()}-{item['idea']}-error"
+                    failed.mkdir(parents=True, exist_ok=True)
+                    record(item["idea"], failed, {"verdict": "error", "lessons": f"Run error: {e}"})
+                    if item["kind"] != "test":  # not retried automatically: a human looks at the log first
+                        memory.close_steps(FRONTIER, "error", item_id=item["id"], run=failed.name)
+            except LimitReached as e:
+                if over_budget(stamp):  # no fallback left
+                    raise
+                print(f"  {e}. Its fallback takes over; interrupted work starts again.", flush=True)
+                time.sleep(60)  # run folders are named by the minute, so a retry needs a new one
     except Stop as e:
         print(f"Stopping early: {e}. The idea in progress stays untested and goes first next time.")
         write_session_report(start)

@@ -89,6 +89,30 @@ def test_caps_expire_and_fall_back(tmp_path, monkeypatch):
     assert loop.role_cfg("novelty1")["agent"] == "agy"
 
 
+def test_limit_mid_run_switches_account(tmp_path, monkeypatch):
+    rec = _setup_records(tmp_path, monkeypatch)
+    monkeypatch.setattr(loop, "CAPPED", {})
+    monkeypatch.setattr(loop, "LIMITED", {})
+    monkeypatch.setattr(loop.shutil, "which", lambda name, path=None: name)
+    monkeypatch.setattr(loop.time, "sleep", lambda s: None)
+    monkeypatch.setattr(loop, "write_session_report", lambda start: None)
+    monkeypatch.setattr(loop, "synthesise", lambda *a: None)
+    for i in ("a", "b", "c"):
+        _write_idea(rec, i, f"Idea {i}")
+    loop.CFG["fallback"] = {"claude-a": "claude-b"}
+    used = []
+
+    def fake_run(idea_id):
+        agent = loop.role_cfg("builder")["agent"]
+        used.append(agent)
+        if agent == "claude-a" or len(used) == 3:
+            raise loop.LimitReached(agent, "hit a usage limit")
+
+    monkeypatch.setattr(loop, "run_idea", fake_run)
+    loop.session(cycles=9)
+    assert used == ["claude-a", "claude-b", "claude-b"]  # switches and goes on, then stops: no account is left
+
+
 def test_missing_cli_falls_back_without_looping(tmp_path, monkeypatch):
     _setup_records(tmp_path, monkeypatch)
     monkeypatch.setattr(loop, "CAPPED", {})

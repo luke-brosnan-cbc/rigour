@@ -32,7 +32,7 @@ $env:CLAUDE_CONFIG_DIR = "$HOME\.claude-b"
 claude
 ```
 
-Run `/login` with the second account, then exit. On macOS or Linux, use `CLAUDE_CONFIG_DIR=~/.claude-b claude`. Then set some roles to the `claude-b` agent.
+Run `/login` with the second account, then exit. On macOS or Linux, use `CLAUDE_CONFIG_DIR=~/.claude-b claude`. Then set some roles to the `claude-b` agent. To use it only when the first account is over a cap, set `"claude-a": "claude-b"` in `fallback`.
 
 You do not store logins in rigour. Claude Code keeps each login in its config folder. Git keeps its own credentials. Never put passwords or tokens in a settings file or in the records.
 
@@ -266,7 +266,7 @@ Builders may download at most 200 MB. rigour does not copy files over 50 MB into
 - `session_usd` and `day_usd` use the USD-equivalent that Claude Code reports at list prices. On a subscription, this measures usage and is not a bill. Codex and Antigravity report no cost, so these caps count Claude calls only.
 - `five_hour_pct` and `seven_day_pct` apply to each account. When an account reaches that share of its subscription limit, its `fallback` takes over. Without a fallback, new work stops. rigour ignores a 5-hour reading after 5 hours and a weekly reading after 7 days.
 
-If an account reports that it reached its limit, the session stops at once. The idea in progress stays untested and goes first next time.
+If an account reaches its limit during a run, its `fallback` takes over for 5 hours and the interrupted work starts again. Without a fallback, the session stops. The idea in progress stays untested and goes first next time.
 
 ```
 py loop.py usage        # the last logged usage per account
