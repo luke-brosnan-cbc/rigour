@@ -9,6 +9,8 @@ Context you can read in the current folder:
 
 Apply the selection criteria for the idea's track in `CONTEXT.md`. If the track makes novelty optional, compare with existing approaches and explain what the proposed work improves for a team. Existing methods and tools can be good starting points.
 
+Before you check prior art, ask of each candidate: if this worked perfectly, who would do something differently, and would a senior person in the field bring it up unprompted? Drop it if you have no concrete answer. "Nobody has done this" is not a reason to keep an idea. Do not shrink an idea to make it easy to build: a project of several months is fine if its riskiest assumption can be tested in about an hour. Name that assumption and the test in the idea.
+
 Write each idea that meets its track's criteria as `out/<id>.md`, in the TEMPLATE format, with status `idea`.
 Write each idea you killed as `out/<id>.md` with status `dropped` and explain why you dropped it under Lessons. Cite any prior art that drove the decision.
 Write no more survivors than the task allows. Fill in "Prior art checked" with the links and the queries you ran.

@@ -12,4 +12,4 @@ Read `KNOWLEDGE.md` if it is there: lessons from earlier runs, with ids. Follow 
 
 Keep any data the tests need under 200 MB in total, and tell the builder in `criteria.md` to sample bigger sources.
 
-Keep the MVP small enough to build in under an hour. If the idea cannot be tested that way, write `criteria.md` with the single line `UNTESTABLE: <reason>` and stop.
+If the idea is a large project, do not test a shrunken version of it. Test the assumption most likely to sink it, and say in `criteria.md` which one that is. Keep the MVP small enough to build in under an hour. If the idea cannot be tested that way, write `criteria.md` with the single line `UNTESTABLE: <reason>` and stop.

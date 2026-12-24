@@ -12,6 +12,7 @@ Goal: never pitch an idea that turns out to be already done. The user should onl
 - Do not show any idea before it has passed the kill check below.
 - Never say "this is narrower than I thought" later. Settle novelty before presenting.
 - If an idea fails, drop it. Do not pitch it with caveats.
+- New is not enough. An idea that nobody would act on fails, even if nobody has done it.
 - If too few survive, generate more and check again. Do not stop at "no ideas".
 - Minimum survivors: keep running rounds until at least 1 idea survives for each role or area the user asked for (or the number they asked for). Budget: up to 6 rounds. Only report "none survived" after the budget is spent, and then report what was tried and the next strategy.
 - Change strategy between rounds. Do not keep generating the same kind of idea. If round 1 used generic combinations, round 2 must use an "unfair edge": data, domain knowledge or tooling that the crowded field (e.g. ML researchers) does not have or does not use.
@@ -32,6 +33,14 @@ Write 15-25 candidates. Use these sources of novelty, not just recall of recent 
 - Fields that move fast (LLMs, AI research) need more rounds and fresher searches (last 3-6 months). Prefer ideas whose edge does not depend on speed.
 
 ## Step 2: Kill check (for every candidate)
+
+Start with the impact check. It is free, so do it before any search. Assume the project worked perfectly:
+- Who, by role, would do something differently? What exactly?
+- Would a senior person in the field bring it up unprompted, cite it, use it or pay for it?
+
+Kill the idea if there is no concrete answer. Typical failures: an audit of someone else's dataset, a port with few users, a small benchmark, a known method on one more dataset, or a finding that is one comparison. Do not kill an idea for being large.
+
+Then check prior art.
 
 Aim to kill the idea. Use at least 3 phrasings and synonyms per idea. Search:
 - Papers: arXiv, Semantic Scholar or OpenAlex, Google Scholar, SSRN, NBER, RePEc/IDEAS, central bank working papers.

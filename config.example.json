@@ -70,6 +70,11 @@
       "model": "haiku",
       "effort": "low"
     },
+    "impact": {
+      "agent": "claude-a",
+      "model": "opus",
+      "effort": "low"
+    },
     "triage": {
       "agent": "claude-a",
       "model": "haiku",

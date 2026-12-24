@@ -5,7 +5,7 @@ Read `KNOWLEDGE.md` if it is there: lessons from earlier runs, with ids. Follow 
 Read `idea.md`, `CONTEXT.md` (the goals and the track's criteria) and `novelty.json` (earlier prior-art checks, may be empty).
 
 Answer "build" only if all of these hold:
-1. A small MVP can show a real result in about an hour, with free, public data. For a large project, judge one slice of its first milestone, not the whole project.
+1. An hour of building, with free, public data, can test the assumption most likely to sink the idea. A finished result is not needed. Never answer "no" because the whole project would take weeks.
 2. The result would tell us something we do not already know from the idea's prior art and lessons.
 3. The idea meets its track's criteria in `CONTEXT.md`.
 

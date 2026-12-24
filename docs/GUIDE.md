@@ -91,6 +91,7 @@ Each role is a separate agent: a fresh, isolated session with its own instructio
 | Role | Default model | Job |
 |---|---|---|
 | `scout` | Sonnet | Generates ideas and drops the ones with clear prior art |
+| `impact` | Opus | Scores whether anyone would care if the idea worked |
 | `precheck` | Haiku | Searches the free APIs with its own queries and stops ideas with a clear match |
 | `novelty1`, `novelty2` | Sonnet, Opus | Two independent prior-art checks |
 | `tiebreak` | Opus | Decides when the two checks disagree |
@@ -152,13 +153,13 @@ On a normal track, novelty decides: an idea that already exists stops after the 
 1. Novelty. First, the pre-check searches the free APIs. One cheap call reads the hits and can rerun the search with better queries. A clear match stops the idea here. Otherwise, two agents search for prior art in separate sessions. Both get the same hits as a head start. If they disagree, the tie-break model decides. An idea that exists stops here.
 
    Adoption tracks skip this step.
-2. Triage. One cheap call reads the idea, the track's criteria and the novelty results. It decides if a build would teach anything new. For a large project, it judges one slice of the first milestone. It also forecasts the chance that the build works. rigour scores that forecast against the verdict.
+2. Triage. One cheap call reads the idea, the track's criteria and the novelty results. It decides if a build would teach anything new. A large project can pass if an hour of building can test its riskiest assumption. It also forecasts the chance that the build works. rigour scores that forecast against the verdict.
 3. Referee spec. The referee writes `criteria.md`, `holdout.md` and pytest tests. The tests go in `.sealed/`, outside the builder's folder.
 4. Build. The builder gets the criteria, the related records and up to two related earlier MVPs. It never sees the tests.
 5. Judge. The referee checks the hash of its tests, runs them, reproduces the result and writes `verdict.json`. The verdict proposes up to three next steps, and it says which stored claims the run confirmed or contradicted.
 6. Record. rigour adds a dated line to the idea, sets its status, adds the next steps to `frontier.jsonl`, rebuilds the index and commits.
 
-Before any of this, the scout step drops near-duplicate ideas. It compares the words of each new idea with the existing records. It uses no LLM.
+Before any of this, the scout step drops near-duplicate ideas. It compares the words of each new idea with the existing records. It uses no LLM. Then the impact check scores each new idea from 1 to 5: who would do something differently if it worked? rigour parks ideas below 4 before it spends anything on novelty or a build. Ideas that you add yourself skip this check. To turn it off, remove `impact` from `roles`.
 
 ## Free prior-art search
 
@@ -190,7 +191,7 @@ py loop.py unschedule
 A session follows these steps:
 
 1. It rebuilds the digest and the search index. This step uses no LLM.
-2. It runs cycles. If fewer than two untested ideas wait, the scout runs first. Then each cycle picks the best next item: a new idea to test, or the next step of an idea that already has a run. See [Pursuit](#pursuit). Every third cycle runs a canary. A failed run parks a new idea, and the session continues.
+2. It runs cycles. If fewer than two untested ideas wait, the scout runs first. The session ends if three scouts in a row leave nothing to do. Then each cycle picks the best next item: a new idea to test, or the next step of an idea that already has a run. See [Pursuit](#pursuit). Every third cycle runs a canary. A failed run parks a new idea, and the session continues.
 3. It writes a report to `journal/` and commits the records.
 
 `night` starts new ideas only before the time is up. The idea in progress always finishes. `auto` counts cycles and has no time limit.
@@ -215,7 +216,7 @@ The reward of a run is 1.0 for `works` with high usefulness, 0.7 for medium, 0.4
 
 A step runs on a copy of the last MVP. The referee writes tests for the step and keeps all earlier tests, so a step cannot lose what earlier runs proved. One idea gets at most two steps per session. If two steps in a row do not raise the reward, rigour closes the idea's open steps and writes "plateau: ready for a human decision" in its file. A step that fails with an error is closed and not retried.
 
-Every second scout call evolves ideas. It gets two or three parents: the best idea for each pair of track and problem, picked in proportion to their rewards. It must write one crossover of two parents, one mutation of one parent and one fresh idea. These ideas get the tag `evolved`, and `stats` compares their first-run reward with fresh ideas.
+Every second scout call evolves ideas. It gets two or three parents: the best idea for each pair of track and problem, picked in proportion to their rewards. It tries a crossover of two parents, a mutation of one parent and a fresh idea, and keeps only those that clear the bar. These ideas get the tag `evolved`, and `stats` compares their first-run reward with fresh ideas.
 
 ## Memory
 
@@ -252,6 +253,7 @@ Each call also has its own limits. These stop a step that hangs or loops:
 | Role | Minutes | USD-equivalent |
 |---|---|---|
 | `precheck`, `triage` | 5 | 0.20 |
+| `impact` | 5 | 0.50 |
 | `synth` | 15 | 0.30 |
 | `novelty1`, `novelty2`, `tiebreak` | 15 | 0.80 |
 | `scout` | 20 | 2.50 |

@@ -157,6 +157,33 @@ def test_agy_call(tmp_path, monkeypatch):
         loop.call("builder", ws)
 
 
+def test_impact_check_parks_minor_ideas(tmp_path, monkeypatch):
+    rec = _setup_records(tmp_path, monkeypatch)
+    for i in ("minor", "major", "broken"):
+        _write_idea(rec, i, f"Idea {i}")
+
+    def fake_call(role, ws, task="", tools=None):
+        text = (ws / "idea.md").read_text(encoding="utf-8")
+        if "broken" not in text:
+            (ws / "impact.json").write_text(json.dumps({"score": 2 if "minor" in text else 4, "reason": "r"}), encoding="utf-8")
+
+    monkeypatch.setattr(loop, "call", fake_call)
+    assert loop.drop_minor(["minor", "major", "broken"]) == ["major", "broken"]
+    assert "status: parked" in (rec / "ideas" / "minor.md").read_text(encoding="utf-8")
+    assert sorted(loop.untested("cv")) == ["broken", "major"]
+
+
+def test_empty_scouts_do_not_end_the_night_at_once(tmp_path, monkeypatch):
+    _setup_records(tmp_path, monkeypatch)
+    scouts = []
+    monkeypatch.setattr(loop, "scout", lambda topic, track: scouts.append(1) or [])
+    monkeypatch.setattr(loop, "canary", lambda **k: [])
+    monkeypatch.setattr(loop, "write_session_report", lambda start: None)
+    monkeypatch.setattr(loop, "synthesise", lambda *a: None)
+    loop.session(cycles=9)
+    assert len(scouts) == 3
+
+
 def test_novelty_cascade_skips_novelty2(tmp_path, monkeypatch):
     rec = _setup_records(tmp_path, monkeypatch)
     _write_idea(rec, "dup-idea", "Existing method port", problem="Already exists.")

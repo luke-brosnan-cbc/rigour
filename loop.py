@@ -81,7 +81,7 @@ SHELL = "PowerShell" if os.name == "nt" else "Bash"
 WEB = ["WebSearch", "WebFetch"]
 PY = [f"{SHELL}(python *)", f"{SHELL}(py *)", f"{SHELL}(pytest *)"]
 R = [f"{SHELL}(Rscript *)", f"{SHELL}(Rscript.exe *)"]
-ROLE_FILES = {"novelty1": "novelty.md", "novelty2": "novelty.md", "tiebreak": "novelty.md", "scout": "scout.md", "triage": "triage.md", "precheck": "precheck.md",
+ROLE_FILES = {"novelty1": "novelty.md", "novelty2": "novelty.md", "tiebreak": "novelty.md", "scout": "scout.md", "triage": "triage.md", "impact": "impact.md", "precheck": "precheck.md",
               "referee_spec": "referee-spec.md", "builder": "builder.md", "referee_judge": "referee-judge.md", "synth": "synth.md"}
 METRICS = ["date", "run", "role", "agent", "model", "cost_usd", "input", "output", "cache_read", "cache_write",
            "web_searches", "seconds", "error", "tokens_total", "five_hour_pct", "seven_day_pct"]
@@ -90,13 +90,14 @@ FRONTIER = RECORDS / "frontier.jsonl"
 KNOWLEDGE = RECORDS / "knowledge.jsonl"
 # (minutes, max_usd) per role, about twice the largest call seen so far. A role's own "minutes" and "max_usd"
 # settings override these. max_call_minutes stays the ceiling. Codex reports no cost, so it gets the time limit only.
-ROLE_LIMITS = {"precheck": (5, 0.20), "triage": (5, 0.20), "synth": (15, 0.30),
+ROLE_LIMITS = {"precheck": (5, 0.20), "triage": (5, 0.20), "impact": (5, 0.50), "synth": (15, 0.30),
                "novelty1": (15, 0.80), "novelty2": (15, 0.80), "tiebreak": (15, 0.80),
                "scout": (20, 2.50), "referee_spec": (20, 2.00), "referee_judge": (20, 1.50), "builder": (30, 1.50)}
 CLI = {"claude": "claude", "codex": "codex", "agy": "agy"}  # agent kind -> command
-AGY_ROLES = {"scout", "novelty1", "novelty2", "tiebreak", "triage", "synth"}  # no shell: agy's sandbox cannot see Python
+AGY_ROLES = {"scout", "novelty1", "novelty2", "tiebreak", "triage", "impact", "synth"}  # no shell: agy's sandbox cannot see Python
 CAPPED: dict[str, str] = {}  # agent -> why; refreshed only before new work, so an agent cannot change in the middle of a run
 LIMITED: dict[str, float] = {}  # agent -> when it refused a call because of its usage limit
+IMPACT_BAR = 4  # out of 5; the scale is in roles/impact.md
 IDLE_MINUTES = 8  # no output for this long: a hung download, install or test run
 
 
@@ -912,9 +913,42 @@ def parents_for(track: str | None) -> list[str]:
         except ValueError:
             continue
         t = track_of(p.read_text(encoding="utf-8"))
-        if meta["status"] != "dropped" and (track is None or t == track):
+        if meta["status"] not in ("dropped", "parked") and (track is None or t == track):
             niche[p.stem] = (t, (meta["problems"] or [""])[0])
     return memory.sample_parents(memory.elites(niche, memory.history(RUNS)))
+
+
+def impact(run: Path, idea_text: str) -> dict:
+    """Would anyone care if this worked? One call, before any search or build."""
+    ws = run / "impact"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "idea.md").write_text(idea_text, encoding="utf-8")
+    write_context(ws, track_of(idea_text))
+    call("impact", ws, tools=["Read", "Write"])
+    return read_json(ws / "impact.json")
+
+
+def drop_minor(ids: list[str]) -> list[str]:
+    """Park the ideas that score below the impact bar. Returns the rest."""
+    if "impact" not in CFG["roles"]:
+        return ids
+    kept = []
+    for i in ids:
+        run = RUNS / f"{now()}-{i}"
+        try:
+            res = impact(run, (RECORDS / "ideas" / f"{i}.md").read_text(encoding="utf-8"))
+            score = float(res["score"])
+        except (SystemExit, KeyError, TypeError, ValueError) as e:  # a broken check must not lose an idea
+            print(f"  impact check failed for {i}, so it stays in the queue: {e}")
+            kept.append(i)
+            continue
+        if score >= IMPACT_BAR:
+            print(f"  impact {score:g}/5: {i}")
+            kept.append(i)
+        else:
+            record(i, run, {"verdict": "skip", "impact": res,
+                            "lessons": f"Impact {score:g}/5: {res.get('reason', '')} Objection: {res.get('objection', '')}"})
+    return kept
 
 
 def scout(topic: str, track: str | None = None) -> list[str]:
@@ -942,11 +976,11 @@ def scout(topic: str, track: str | None = None) -> list[str]:
         task += (f"\nFor {', '.join(adopt)} ideas novelty is optional. Use the search steps in the vetted-idea-generation "
                  "skill, then apply that track's adoption criteria in CONTEXT.md when deciding what survives. "
                  "An existing tool or method can support a proposal with a useful, testable adoption plan.")
-    task += f"\nWrite at most {CFG.get('scout_survivors', 3)} survivors."
+    task += f"\nWrite at most {CFG.get('scout_survivors', 3)} survivors. None is a good answer: do not lower the bar to fill the list."
     if evolve:
         task += ("\nEvolve mode. `parents/` holds the best earlier ideas, with their run results in Progress. "
-                 "Make your survivors one crossover that combines two parents, one mutation that changes one thing about "
-                 "one parent (its user, its data or its method), and one fresh idea. List each child's parents in `related`.")
+                 "Try a crossover that combines two parents, a mutation that changes one thing about "
+                 "one parent (its user, its data or its method), and a fresh idea. Keep only those that clear the bar. List each child's parents in `related`.")
     related(ws, task)
     knowledge_pack(ws, "scout", task)
     call("scout", ws, task=task)
@@ -954,7 +988,7 @@ def scout(topic: str, track: str | None = None) -> list[str]:
     rebuild()
     commit(f"scout: {len(added)} ideas")
     print(f"added {len(added)} ideas: {', '.join(added)}")
-    return added
+    return drop_minor(added)
 
 
 CALIBRATION_FIELDS = ["date", "canary", "agent", "verdict", "caught", "confidence", "kind"]
@@ -1074,7 +1108,7 @@ def session(topic: str = "", cycles: int | None = None, minutes: float | None = 
     rebuild()  # orient: fresh digest and search index before any agent runs
     canary_pool = dropped_ideas()
     steps_done: Counter = Counter()  # advance steps per idea this session, so one idea cannot take the whole night
-    c = 0
+    c = empty = 0
     try:
         while go() and (cycles is None or c < cycles):
             c += 1
@@ -1092,8 +1126,15 @@ def session(topic: str = "", cycles: int | None = None, minutes: float | None = 
                 hist = memory.history(RUNS)
                 items = [{"id": i, "idea": i, "kind": "test"} for i in queue]
                 items += [s for s in open_steps(track) if steps_done[s["idea"]] < memory.MAX_STEPS_PER_SESSION]
-                if not items or not go():
+                if not go():
                     break
+                if not items:
+                    empty += 1
+                    if empty == 3:
+                        print("Three scouts in a row found nothing worth a build.")
+                        break
+                    continue
+                empty = 0
                 item = memory.choose(items, hist, sum(len(memory.judged(hist, i)) for i in hist))
                 print(f"   next: {item['id']} ({item['kind']})" + (f": {item['step'][:120]}" if item["kind"] != "test" else ""))
                 try:

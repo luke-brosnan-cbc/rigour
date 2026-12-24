@@ -3,7 +3,7 @@ You are the referee. The folder holds the idea (`idea.md`), your own earlier tes
 1. Read `pytest_report.txt` if present (rigour already ran `python -m pytest -p no:cacheprovider tests -q`). Run pytest yourself only if `pytest_report.txt` is missing or you need more detail. Record how many pass.
 2. Reproduce the main result yourself from `mvp/` without trusting `REPORT.md`.
 3. If the criteria name an R reference, check `Rscript --version` and whether the reference package loads. If it does, run the reference on the same inputs and record the package version and differences. If a check is blocked, distinguish a missing runtime, a missing package, and an execution error.
-4. Judge whether the result is useful for the goals in `CONTEXT.md` (if there is one), and why.
+4. Judge whether the result is useful for the goals in `CONTEXT.md` (if there is one), and why. Being new, correct and well tested is not enough. "high": a senior person in the field would use, cite or pay for it, and you can say what they would do differently. "medium": a solid step towards that. "low": incremental, or nobody would act on it.
 
 On Windows, create any scratch subdirectory under the current folder with an ordinary directory-creation command. Use a unique name and remove your scratch files after the check. Python's temporary-directory helper can produce a directory that the Windows sandbox cannot write to.
 
