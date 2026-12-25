@@ -173,6 +173,32 @@ def test_impact_check_parks_minor_ideas(tmp_path, monkeypatch):
     assert sorted(loop.untested("cv")) == ["broken", "major"]
 
 
+def test_scout_scores_only_its_survivors_and_alternates(tmp_path, monkeypatch):
+    rec = _setup_records(tmp_path, monkeypatch)
+    scored, evolved = [], []
+    monkeypatch.setattr(loop, "drop_minor", lambda ids: scored.extend(ids) or ids)
+    monkeypatch.setattr(loop, "parents_for", lambda track: evolved.append(track) or [])
+    minute = iter(range(10, 60))
+    monkeypatch.setattr(loop, "now", lambda fmt="": f"20261225-02{next(minute)}")
+
+    def fake_call(role, ws, task="", tools=None):
+        for i, status in (("good", "idea"), ("bad", "dropped")):
+            (ws / "out" / f"{i}.md").write_text(f"---\nid: {i}\ntitle: {i}\nstatus: {status}\nupdated: 2026-12-25\ntags: [cv]\n---\n\n## Problem\n\n{i}\n", encoding="utf-8")
+
+    monkeypatch.setattr(loop, "call", fake_call)
+    (rec / "runs" / "20261225-0115-misc-killed-cv-scout-1").mkdir()  # an idea's run, not a scout's
+    loop.scout("", "cv")
+    assert scored == ["good"]
+    assert evolved == []  # the first scout starts fresh
+    loop.CFG["evolve_tracks"] = ["oe"]
+    loop.scout("", "cv")
+    assert evolved == []
+    del loop.CFG["evolve_tracks"]
+    loop.RUNS.joinpath("20261225-0159-scout-cv").mkdir()
+    loop.scout("", "oe")
+    assert evolved == ["oe"]
+
+
 def test_empty_scouts_do_not_end_the_night_at_once(tmp_path, monkeypatch):
     _setup_records(tmp_path, monkeypatch)
     scouts = []

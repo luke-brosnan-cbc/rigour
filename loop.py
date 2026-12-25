@@ -953,7 +953,8 @@ def drop_minor(ids: list[str]) -> list[str]:
 
 def scout(topic: str, track: str | None = None) -> list[str]:
     # every second scout call evolves the best earlier ideas (crossover and mutation), the others start fresh
-    parents = parents_for(track) if len(list(RUNS.glob("*-scout*"))) % 2 else []
+    odd = len(list(RUNS.glob("????????-????-scout*"))) % 2  # not "*-scout*": idea names can contain "scout"
+    parents = parents_for(track) if odd and track in CFG.get("evolve_tracks", [track]) else []
     evolve = len(parents) >= 2
     ws = RUNS / (f"{now()}-scout" + ("-evolve" if evolve else "") + (f"-{track}" if track else ""))
     (ws / "out").mkdir(parents=True)
@@ -988,7 +989,8 @@ def scout(topic: str, track: str | None = None) -> list[str]:
     rebuild()
     commit(f"scout: {len(added)} ideas")
     print(f"added {len(added)} ideas: {', '.join(added)}")
-    return drop_minor(added)
+    queued = set(untested())  # the scout also writes the ideas it dropped: nothing to score there
+    return drop_minor([i for i in added if i in queued])
 
 
 CALIBRATION_FIELDS = ["date", "canary", "agent", "verdict", "caught", "confidence", "kind"]

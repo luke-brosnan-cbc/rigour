@@ -71,6 +71,7 @@ Settings that hold a set of values (`roles`, `agents`, `budget`) merge one level
 | `agents` | `claude-a`, `claude-b`, `codex`, `agy`, `local` | Each agent's kind (`claude`, `codex`, `agy` or `openai_compat`) and its settings |
 | `fallback` | Sonnet on `claude-a` for `codex` and `agy` | The agent to use when another agent is not installed or is over a usage cap. See [Fallback](#fallback). |
 | `adoption_tracks` | `[]` | Tracks where novelty does not decide anything |
+| `evolve_tracks` | all | The tracks where every second scout evolves earlier ideas. Leave out a track whose earlier ideas are weak. |
 | `scout_survivors` | `3` | The maximum number of ideas that one scout keeps |
 | `duplicate_threshold` | `0.45` | The TF-IDF cosine similarity at which a new idea counts as a duplicate |
 | `novelty_cascade_confidence` | `0.85` | Skip `novelty2` when `novelty1` finds a matching URL at or above this confidence (`null` runs both) |
