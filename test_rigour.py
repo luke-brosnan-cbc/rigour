@@ -319,3 +319,9 @@ def test_backfill_promote_and_dashboard(tmp_path, monkeypatch):
     out = loop.promote("alpha", str(dest))
     assert (out / "app.py").is_file() and (out / "tests" / "test_app.py").is_file()
     assert (out / "pyproject.toml").is_file() and (out / "README.md").is_file()
+
+
+def test_agent_json_with_bom(tmp_path):
+    p = tmp_path / "novelty.json"
+    p.write_text('{"verdict": "novel"}', encoding="utf-8-sig")
+    assert loop.read_json(p) == loop.read_optional(p, {}) == {"verdict": "novel"}

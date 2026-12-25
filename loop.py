@@ -468,7 +468,7 @@ def usage(probe: bool = False) -> None:
 def read_json(path: Path) -> dict:
     if not path.exists():
         raise SystemExit(f"Expected {path} but the agent did not write it")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))  # -sig: agents on Windows can write a BOM)
 
 
 def seal(folder: Path) -> str:
@@ -539,7 +539,7 @@ def knowledge_pack(ws: Path, role: str, text: str) -> None:
 def read_optional(path: Path, default):
     """An agent's optional JSON output. Missing or malformed files give the default."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return default
 
